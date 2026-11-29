@@ -11,6 +11,8 @@ from lib.nfo_parser import find_edition_from_nfo, find_folder_edition_from_nfo, 
 from lib.filename_parser import parse_edition_from_filename, parse_quality_from_filename, normalize_edition_name
 from lib.custom_mappings import clear_custom_mappings_cache
 from lib.backup_manager import BackupManager
+from lib.path_filter import get_exclusion_tokens, is_path_excluded
+from lib.audit_manager import FieldLockManager
 
 
 class PlannedChange:
@@ -337,17 +339,21 @@ class VersionUpdater:
             in_videoversion=in_videoversion
         )
 
-    def scan_for_changes(self, progress_callback=None, force_full=False):
+    def scan_for_changes(self, progress_callback=None, force_full=False, preserve_nfo_cache=False):
         """
         Scans movies and TV episodes concurrently, checks NFOs/filenames,
         and identifies planned changes. Supports incremental scanning.
         """
-        clear_nfo_cache()
+        clear_nfo_cache(keep_shared=preserve_nfo_cache)
         clear_custom_mappings_cache()
         self.load_version_types()
         assets = self.fetch_all_video_assets()
 
-        # Deduplicate by idFile and build folder + multi-version maps
+        # Deduplicate by idFile, filter excluded paths & locked items, and build folder + multi-version maps
+        db_key = self.adapter.get_display_name() if hasattr(self.adapter, "get_display_name") else "default"
+        excl_tokens = get_exclusion_tokens(self.settings)
+        lock_mgr = FieldLockManager(db_key)
+
         dedup_assets = []
         seen_file_ids = set()
         folder_counts = {}
@@ -358,6 +364,12 @@ class VersionUpdater:
             if id_file in seen_file_ids:
                 continue
             seen_file_ids.add(id_file)
+
+            if excl_tokens and is_path_excluded(item.get("strPath"), precomputed_tokens=excl_tokens):
+                continue
+            if lock_mgr.is_locked(item["media_type"], item["idMedia"], "version"):
+                continue
+
             dedup_assets.append(item)
 
             fk = (item["strPath"] or "").rstrip("/\\").lower()
@@ -369,7 +381,6 @@ class VersionUpdater:
         shared_folders = {k for k, v in folder_counts.items() if v > 1}
         multiversion_keys = {k for k, v in media_file_counts.items() if v > 1}
 
-        db_key = self.adapter.get_display_name() if hasattr(self.adapter, "get_display_name") else "default"
         use_incremental = getattr(self.settings, "incremental_scan", True) and not force_full
         previously_scanned = self._load_scanned_ids(db_key) if use_incremental else set()
 
@@ -436,7 +447,9 @@ class VersionUpdater:
 
         # Step 1: Create backup first!
         log("Taking backup before applying {} changes...".format(len(planned_changes)))
-        backup_info = self.backup_mgr.create_backup()
+        scoped_fids = [c.id_file for c in planned_changes if c.id_file is not None]
+        row_scopes = [{"table": "videoversion", "col": "idFile", "ids": scoped_fids}] if scoped_fids else None
+        backup_info = self.backup_mgr.create_backup(row_scopes=row_scopes)
         log("Backup completed: {}".format(backup_info.label))
 
         applied_count = 0

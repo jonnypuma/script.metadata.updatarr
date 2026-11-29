@@ -7,6 +7,61 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [0.4.0] - 2026-11-29
+
+### Added
+- **Complete Default Version Swapping & Resume Sync (`lib/default_version_manager.py`):** Swapping a default movie or episode version now updates Kodi's playable file path columns (`movie.c22` / `episode.c18`), copies active `bookmark` resume points (`type = 1`), uses cross-DB sorting, and creates row-scoped backups of `movie`/`episode`, `files`, and `bookmark`.
+- **Bulk Auto-Select Preferred Default Versions (`lib/default_version_manager.py`, `main.py`, `service.py`, `resources/settings.xml`):** Added **Video Versions: Auto-Select Preferred Defaults** (`--auto-defaults` / `action=autodefaults`) plus optional scheduled rule `auto_default_version_rule` (`Prefer Highest Quality (4K DV/HDR > 4K > 1080p)`, `Prefer Director's / Extended Cut`, `Prefer Theatrical / Standard Cut`).
+- **Smart Exponential Retry Backoff (`lib/metadata_updater.py`):** Items with unfillable metadata gaps (such as newly aired episodes whose title/plot hasn't arrived on TMDB yet) are no longer skipped forever in `metadata_scan_state.json`; they now retry automatically on a `24h -> 7d -> 30d` cooldown until resolved.
+- **Fast Row-Scoped Differential MariaDB Backups (`lib/backup_manager.py`):** Incremental MariaDB/MySQL updates touching `<= 500` items now create instant JSON row-scoped differential snapshots (`mysql_diff_<db>_bak_<ts>.json`) instead of cloning 97,000-row tables, fully integrated into **Restore Database Backup** and `3+` backup retention pruning.
+- **Shared NFO Read Cache & `Textures*.db` Cache Invalidation (`lib/nfo_parser.py`, `lib/texture_cache.py`, `lib/metadata_updater.py`, `lib/version_updater.py`):**
+  - Combined (`Run All` / scheduled / multi-schema) runs share directory `.nfo` listings and decoded `.nfo` text in RAM so SMB `.nfo` files are read only once across both scanners.
+  - Overwritten artwork URLs (such as `image://video@...` episode frame thumbs or repaired `404` links) are automatically invalidated in Kodi's local `Textures*.db` (`Textures13.db` / `Textures14.db`) and `Thumbnails/` folder.
+- **Duplicate TV Episode Grouping & Orphaned `videoversion` Cleaner (`lib/duplicate_grouper.py`, `main.py`, `lib/diagnostics.py`):** Expanded **Video Versions: Group Duplicates & Clean Orphans** (`--group-duplicates`) to merge duplicate TV `episode` rows sharing `(idShow, season, episode)` into Episode Video Versions (with orphan link cleanup) and clean dangling `videoversion` rows pointing to deleted files/media.
+- **Broken (`404`/`410`) Remote Artwork Scanner & Repair (`lib/artwork_health.py`, `main.py`):** Added **Artwork: Scan & Repair Broken (404) Links** (`--repair-art` / `action=repairart`) to check remote HTTP/HTTPS `art` URLs concurrently (`HEAD` with `GET Range: bytes=0-0` fallback), replace dead links with live TMDB / Fanart.tv / OMDb URLs, and purge stale thumbnails in `Textures*.db`.
+- **GUI Editor for `custom_mappings.json` (`lib/custom_mappings.py`, `main.py`):** Added **Manage Custom Version Mappings** (`--mappings` / `action=mappings`) to add, edit, or delete custom edition `rename` rules and `ignore` tokens directly inside Kodi.
+- **Multi-Schema MariaDB Sync (`lib/config.py`, `main.py`, `service.py`, `resources/settings.xml`):** Added optional `sync_all_mysql_schemas` toggle to apply Video Version and Missing Metadata updates across all active Kodi video schemas on a MariaDB server (e.g., `kodi22_videos154` and `kodi22_videos150`).
+
+---
+
+## [0.3.0] - 2026-11-29
+
+### Added
+- **Season-Level Episode Batching (`lib/tmdbhelper_client.py`):** `get_episode_details()` now extracts episode titles, plots, runtimes, stills, crew, and guest stars directly from the cached `tv/{id}/season/{s}` payload (1 request per season instead of 1 per episode, reducing API calls by 10x–25x on large TV libraries), falling back to individual episode calls only when per-episode fallback-language translations are required.
+- **Persisted Background Schedule & Playback Guard (`service.py`):**
+  - Persists `last_schedule_run` in `addon_data/script.metadata.updatarr/service_state.json` so **Weekly** (`168h`) and **Monthly** (`720h`) schedules survive Kodi restarts.
+  - Defers background scans/commits while `xbmc.Player().isPlayingVideo()` is active, includes Movie Sets in scheduled runs, and writes structured background run logs (`updatarr_*.log`).
+- **Auto-Build Movie Sets with "Min 2 Movies" Rule (`lib/metadata_updater.py`, `resources/settings.xml`):** Automatically links unassigned movies (`idSet = 0 / NULL`) to their `.nfo` `<set>` or TMDB `belongs_to_collection` (creating the set, overview, and set artwork), with `movie_sets_min_two` enabled by default so brand-new sets are only created when you own 2+ movies in that franchise.
+- **Single-Item Context Menu Metadata Scan (`context.py`, `lib/metadata_updater.py`):** Added **Scan & Fill Missing Metadata Now** to the right-click context menu for instant single-movie, TV show (show + seasons + episodes), season, episode, or movie set enrichment.
+- **Library Health & Quota Dashboard (`lib/diagnostics.py`, `main.py`):** Added **Library Health & Quota Dashboard** (`--status` / `action=status`) reporting missing metadata/artwork/`streamdetails` counts, foreign certification counts, remaining OMDb daily quota (`xxx / 950`), locked/audited counts, excluded paths, and next scheduled run time.
+- **Missing Trailers & Production Countries (`lib/metadata_updater.py`, `lib/tmdbhelper_client.py`, `lib/omdb_client.py`):** Recovers missing YouTube trailers (`movie.c19` -> `plugin://plugin.video.youtube/play/?video_id=...`) and production countries (`movie.c21` + `country` / `country_link`).
+- **Persist Resolved `tmdb` UniqueIDs (`lib/metadata_updater.py`):** Newly resolved `tmdb` IDs (from `imdb` `/find` lookups) are now saved into Kodi's `uniqueid` table so future runs never need to re-resolve them.
+
+### Fixed
+- **Duplicate Movie Grouper Backup Coverage & Orphan Cleanup (`lib/duplicate_grouper.py`, `lib/backup_manager.py`):** `group_duplicate_movies()` now snapshots `movie` and all relational tables on MariaDB/MySQL, respects `excluded_paths` and field locks, and cleans up orphaned rows across `uniqueid`, `art`, `actor_link`, `director_link`, `writer_link`, `genre_link`, `studio_link`, `country_link`, `tag_link`, and `rating`.
+
+---
+
+## [0.2.0] - 2026-11-28
+
+### Added
+- **Country-Specific Age Ratings / Certifications (`lib/tmdbhelper_client.py`, `lib/omdb_client.py`, `lib/metadata_updater.py`):**
+  - Added `certification_country` setting (ISO-3166-1 code such as `US`, `DK`, `DE`, `UK`, `NL`, `SE`, `NO`, `FI`, `FR`, `BE`, `AT`, `AU`) with regional neighbor-country age conversion when local TMDB certifications are not yet available.
+  - Added optional `replace_foreign_certifications` toggle to convert existing foreign MPAA strings (e.g. `Rated PG-13` / `US:TV-MA`) into your country's rating format.
+- **Primary + Fallback TMDB Language (`lib/tmdbhelper_client.py`):** Added `tmdb_fallback_language` (default `en-US`) using single-request TMDB `translations` appends (plus fallback request support) so untranslated plots, taglines, and titles automatically fall back per field.
+- **Movie Sets / Collections Enrichment (`lib/metadata_updater.py`, `main.py`):** Fills missing `sets.strOverview`, `sets.strSet`, and collection artwork (`poster`, `fanart`, `clearlogo`) from member `.nfo` `<set>` tags or TMDB `/collection/{id}`, plus a new **Movie Sets Only** scope option.
+- **Placeholder Episode Title Replacement (`lib/metadata_updater.py`, `lib/tmdbhelper_client.py`):** Detects placeholder episode titles (`TBA`, `TBD`, `Episode 1`, `Ep. 1`, `Folge 1`, `Afsnit 1`, `Aflevering 1`, etc.) and replaces `episode.c00` once the real title is available.
+- **Directors & Writers Recovery (`lib/metadata_updater.py`):** Fills missing directors and writers across movies (`c15` + `director_link`, `c06` + `writer_link`) and episodes (`c10` + `director_link`, `c04` + `writer_link`) from `.nfo`, TMDB crew credits, and OMDb.
+- **Missing Artwork & Clean Episode Stills (`lib/metadata_updater.py`, `lib/fanart_client.py`):**
+  - Populates missing `poster`, `fanart`, `clearlogo` (movies, TV shows, movie sets, seasons) and episode `thumb` stills in Kodi's `art` table via `.nfo`, TMDB `images`, and optional **Fanart.tv** (`19 req/s` safe cap).
+  - Added `replace_autogenerated_episode_thumbs` toggle to replace `image://video@...` auto-extracted frame thumbs with clean episode stills.
+- **Per-Item Audit Trail, Revert & Field Locking (`lib/audit_manager.py`, `context.py`, `addon.xml`):**
+  - Expanded context menu (`Manage -> Metadata Updatarr: Manage Item`) to movies, TV shows, seasons, episodes, and movie sets.
+  - Added **View Metadata Audit & Sources**, **Revert & Lock Updated Field**, and **Keep / Lock Item Fields** (`field_locks.json` + `metadata_audit.json`).
+- **Library Path / Source Exclusions (`lib/path_filter.py`, `main.py`):** Added `excluded_paths` setting and interactive **Manage Excluded Library Paths** menu (`--excluded-paths`) respected by both Video Versions and Missing Metadata scanners.
+
+---
+
 ## [0.1.4] - 2026-11-22
 
 ### Added

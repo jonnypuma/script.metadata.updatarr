@@ -12,21 +12,59 @@ if ADDON_DIR not in sys.path:
 
 from lib.kodi_compat import (
     is_kodi, get_addon, log, show_notification, show_ok_dialog,
-    show_yesno_dialog, show_select_dialog, show_text_dialog, ProgressDialog
+    show_yesno_dialog, show_select_dialog, show_text_dialog, show_input_dialog, ProgressDialog
 )
-from lib.config import AddonSettings, resolve_database_config
+from lib.config import AddonSettings, resolve_database_config, resolve_target_database_configs
 from lib.db_adapter import get_adapter_for_config, list_mysql_video_databases
 from lib.backup_manager import BackupManager
 from lib.version_updater import VersionUpdater, find_normalizable_labels, apply_label_normalization
-from lib.default_version_manager import get_multiversion_items, swap_default_version
-from lib.duplicate_grouper import find_duplicate_movies, group_duplicate_movies
+from lib.default_version_manager import (
+    get_multiversion_items, swap_default_version,
+    AUTO_DEFAULT_RULES, preview_auto_default_versions, apply_auto_default_versions
+)
+from lib.duplicate_grouper import (
+    find_duplicate_movies, group_duplicate_movies,
+    find_duplicate_episodes, group_duplicate_episodes,
+    find_orphaned_videoversions, clean_orphaned_videoversions
+)
+from lib.artwork_health import scan_broken_artwork, repair_broken_artwork
+from lib.custom_mappings import get_raw_custom_mappings, save_custom_mappings
 from lib.metadata_updater import MetadataUpdater
+from lib.diagnostics import build_diagnostics_report
+from lib.path_filter import load_saved_excluded_paths, save_excluded_paths
 from lib.run_logger import build_summary_lines, write_run_log, get_log_dir
 
 
-def run_scan_and_update(dry_run=False, force_full=False):
+def _sync_extra_version_schemas(settings, extra_configs, force_full=False):
+    """Apply video version updates to secondary MariaDB schemas when multi-schema sync is enabled."""
+    synced_msgs = []
+    for cfg in extra_configs:
+        adapter = None
+        try:
+            adapter = get_adapter_for_config(cfg)
+            adapter.connect()
+            db_lbl = adapter.get_display_name()
+            upd = VersionUpdater(adapter, settings)
+            sres = upd.scan_for_changes(force_full=force_full, preserve_nfo_cache=True)
+            if sres.changes:
+                ares = upd.apply_changes(sres.changes)
+                synced_msgs.append("{}: {} updated".format(db_lbl, ares.applied_count))
+            else:
+                synced_msgs.append("{}: up to date".format(db_lbl))
+        except Exception as e:
+            log("Secondary schema version sync error on {}: {}".format(cfg, e), "warning")
+            synced_msgs.append("{}: error ({})".format(cfg.name, e))
+        finally:
+            if adapter:
+                adapter.close()
+    return synced_msgs
+
+
+def run_scan_and_update(dry_run=False, force_full=False, preserve_nfo_cache=False):
     settings = AddonSettings()
-    config = resolve_database_config(settings)
+    configs = resolve_target_database_configs(settings) if not dry_run else [resolve_database_config(settings)]
+    config = configs[0]
+    extra_configs = configs[1:]
     log("Resolved DB configuration: {}".format(config))
 
     try:
@@ -67,13 +105,25 @@ def run_scan_and_update(dry_run=False, force_full=False):
         return not progress.is_canceled()
 
     try:
-        scan_res = updater.scan_for_changes(progress_callback=on_progress, force_full=force_full)
+        scan_res = updater.scan_for_changes(
+            progress_callback=on_progress,
+            force_full=force_full,
+            preserve_nfo_cache=preserve_nfo_cache
+        )
     finally:
         progress.close()
 
     changes = scan_res.changes
     if not changes:
-        show_ok_dialog("Scan Complete", "Your video versions are already up to date! No changes needed.")
+        extra_note = ""
+        if extra_configs and not dry_run:
+            extra_res = _sync_extra_version_schemas(settings, extra_configs, force_full=force_full)
+            if extra_res:
+                extra_note = "\n\nSecondary schemas:\n" + "\n".join(extra_res)
+        show_ok_dialog(
+            "Scan Complete",
+            "Your video versions are already up to date! No changes needed.{}".format(extra_note)
+        )
         adapter.close()
         return
 
@@ -162,6 +212,8 @@ def run_scan_and_update(dry_run=False, force_full=False):
 
         show_text_dialog("Update Summary", "\n".join(summary_report))
         show_notification("Metadata Updatarr", "Updated {} versions".format(res.applied_count))
+        if extra_configs:
+            _sync_extra_version_schemas(settings, extra_configs, force_full=force_full)
         if is_kodi():
             import xbmc
             xbmc.executebuiltin("Container.Refresh")
@@ -298,7 +350,7 @@ def run_manage_default_versions():
 
             display_items = []
             for it in items:
-                tag = "🎬 [Movie]" if it.media_type == "movie" else "📺 [TV]"
+                tag = "[Movie]" if it.media_type == "movie" else "[TV]"
                 def_ver = it.get_default_version()
                 def_name = def_ver.type_name if def_ver else "Unknown"
                 display_items.append(u"{} {}  (Default: {})".format(tag, it.title, def_name))
@@ -312,7 +364,7 @@ def run_manage_default_versions():
             # Show versions for chosen item
             ver_labels = []
             for v in chosen_item.versions:
-                star = "★ " if v.is_default else "  "
+                star = "* " if v.is_default else "  "
                 status = " [ACTIVE DEFAULT]" if v.is_default else ""
                 ver_labels.append(u"{}{}{} ({})".format(star, v.type_name, status, v.filename))
 
@@ -444,10 +496,140 @@ def run_normalize_db_labels():
         adapter.close()
 
 
+def run_auto_default_versions():
+    settings = AddonSettings()
+    rule_items = [
+        ("4k_hdr", AUTO_DEFAULT_RULES["4k_hdr"]),
+        ("directors_extended", AUTO_DEFAULT_RULES["directors_extended"]),
+        ("theatrical", AUTO_DEFAULT_RULES["theatrical"]),
+    ]
+    r_idx = show_select_dialog(
+        "Select Preferred Default Version Rule",
+        [lbl for _, lbl in rule_items]
+    )
+    if r_idx < 0 or r_idx >= len(rule_items):
+        return
+    rule_key, rule_label = rule_items[r_idx]
+
+    scope_opts = [
+        (None, "Movies & TV Episodes"),
+        ("movie", "Movies Only"),
+        ("episode", "TV Episodes Only"),
+    ]
+    s_idx = show_select_dialog("Select Media Scope", [lbl for _, lbl in scope_opts])
+    if s_idx < 0 or s_idx >= len(scope_opts):
+        return
+    media_scope, scope_label = scope_opts[s_idx]
+
+    config = resolve_database_config(settings)
+    try:
+        adapter = get_adapter_for_config(config)
+        adapter.connect()
+    except Exception as e:
+        log("Failed to connect to database: {}".format(e), "error")
+        show_ok_dialog("Connection Error", "Could not connect to database:\n{}".format(e))
+        return
+
+    db_label = adapter.get_display_name()
+    try:
+        planned = preview_auto_default_versions(
+            adapter, rule=rule_key, media_type=media_scope, settings=settings
+        )
+        if not planned:
+            show_ok_dialog(
+                "Auto-Select Default Versions",
+                "All multi-version items in {} [{}] already match '{}'!".format(
+                    db_label, scope_label, rule_label
+                )
+            )
+            return
+
+        preview_lines = [
+            "=== Auto-Select Default Versions Preview ===",
+            "Database: {}".format(db_label),
+            "Rule: {}".format(rule_label),
+            "Scope: {}".format(scope_label),
+            "Items to swap: {}".format(len(planned)),
+            "--------------------------------------------------",
+            ""
+        ]
+        for p in planned:
+            old_v = p["old_version"]
+            new_v = p["new_version"]
+            old_lbl = "{} ({})".format(old_v.type_name, old_v.filename) if old_v else "idFile {}".format(p["old_file_id"])
+            new_lbl = "{} ({})".format(new_v.type_name, new_v.filename)
+            tag = "[Movie]" if p["media_type"] == "movie" else "[TV]"
+            preview_lines.append(u"- {} {}\n  Current: {}\n  New Default: {}\n".format(
+                tag, p["title"], old_lbl, new_lbl
+            ))
+
+        show_text_dialog("Auto-Select Default Versions Preview", "\n".join(preview_lines))
+        if is_kodi():
+            import xbmc
+            xbmc.sleep(200)
+
+        choice = show_select_dialog(
+            "Swap {} Default Version(s)?".format(len(planned)),
+            [
+                "Apply {} Default Swap(s) to {} (Backup First)".format(len(planned), db_label),
+                "Cancel"
+            ]
+        )
+        if choice != 0:
+            return
+
+        swapped_cnt, backup_info = apply_auto_default_versions(
+            adapter,
+            rule=rule_key,
+            media_type=media_scope,
+            sync_watched=settings.sync_watched_on_swap,
+            retention=settings.backup_retention,
+            settings=settings,
+            planned=planned
+        )
+        report_lines = [
+            "=== Auto-Select Default Versions: Complete ===",
+            "Database: {}".format(db_label),
+            "Rule: {}".format(rule_label),
+            "Defaults swapped: {}".format(swapped_cnt),
+            "Backup: {}".format(backup_info.label if backup_info else "None"),
+            "--------------------------------------------------",
+            ""
+        ] + preview_lines[7:]
+        log_path = write_run_log(report_lines)
+        if log_path:
+            report_lines.insert(5, "Log file: {}".format(log_path))
+
+        show_text_dialog("Auto-Select Default Versions Summary", "\n".join(report_lines))
+        show_notification("Metadata Updatarr", "Swapped {} default version(s)".format(swapped_cnt))
+        if is_kodi():
+            import xbmc
+            xbmc.executebuiltin("Container.Refresh")
+    except Exception as e:
+        log("Error auto-selecting default versions: {}".format(e), "error")
+        show_ok_dialog("Update Failed", "Could not auto-select default versions:\n{}".format(e))
+    finally:
+        adapter.close()
+
+
 def run_group_duplicates():
     settings = AddonSettings()
+    mode_opts = [
+        ("movies", "Group Duplicate Movies (Same TMDB/IMDB ID)"),
+        ("episodes", "Group Duplicate TV Episodes (Same Show + SxxExx)"),
+        ("orphans", "Clean Orphaned Video Version Links"),
+        ("all", "Scan All (Movies + TV Episodes + Orphaned Links)"),
+    ]
+    m_idx = show_select_dialog(
+        "Group Duplicates & Clean Orphan Versions",
+        [lbl for _, lbl in mode_opts]
+    )
+    if m_idx < 0 or m_idx >= len(mode_opts):
+        return
+    mode_key, mode_lbl = mode_opts[m_idx]
+
     config = resolve_database_config(settings)
-    log("Resolving DB for grouping duplicate movies: {}".format(config))
+    log("Resolving DB for {}: {}".format(mode_lbl, config))
 
     try:
         adapter = get_adapter_for_config(config)
@@ -459,24 +641,27 @@ def run_group_duplicates():
 
     db_label = adapter.get_display_name()
     try:
-        groups = find_duplicate_movies(adapter)
-        if not groups:
+        movie_groups = find_duplicate_movies(adapter, settings=settings) if mode_key in ("movies", "all") else []
+        ep_groups = find_duplicate_episodes(adapter, settings=settings) if mode_key in ("episodes", "all") else []
+        orphans = find_orphaned_videoversions(adapter) if mode_key in ("orphans", "all") else []
+
+        if not movie_groups and not ep_groups and not orphans:
             show_ok_dialog(
-                "Group Duplicate Movies",
-                "No duplicate movie entries (matching TMDB/IMDB ID) were found in {}.".format(db_label)
+                "No Issues Found",
+                "No duplicate entries or orphaned version links found in {} [{}]!".format(db_label, mode_lbl)
             )
             return
 
-        total_extra = sum(len(g.secondaries) for g in groups)
         preview_lines = [
-            "=== Group Duplicate Movies Preview: {} ===".format(db_label),
-            "Duplicate movie groups found: {}".format(len(groups)),
-            "Extra movie entries to merge into versions: {}".format(total_extra),
+            "=== Group Duplicates & Clean Orphans Preview: {} ===".format(db_label),
+            "Duplicate movie groups: {}".format(len(movie_groups)),
+            "Duplicate episode groups: {}".format(len(ep_groups)),
+            "Orphaned videoversion rows: {}".format(len(orphans)),
             "--------------------------------------------------",
             ""
         ]
-        for g in groups:
-            preview_lines.append(u"• {} [{}] ({} files)".format(
+        for g in movie_groups:
+            preview_lines.append(u"[Movie] {} [{}] ({} files)".format(
                 g.title, g.key_label, 1 + len(g.secondaries)
             ))
             preview_lines.append(u"  Primary: {}".format(g.primary["strFilename"]))
@@ -484,49 +669,79 @@ def run_group_duplicates():
                 preview_lines.append(u"  + Merge: {}".format(s["strFilename"]))
             preview_lines.append("")
 
-        show_text_dialog("Group Duplicate Movies Preview", "\n".join(preview_lines))
+        for g in ep_groups:
+            preview_lines.append(u"[Episode] {} ({} files)".format(
+                g.title, 1 + len(g.secondaries)
+            ))
+            preview_lines.append(u"  Primary: {}".format(g.primary["strFilename"]))
+            for s in g.secondaries:
+                preview_lines.append(u"  + Merge: {}".format(s["strFilename"]))
+            preview_lines.append("")
+
+        for o in orphans:
+            preview_lines.append(u"[Orphan] {}:{} idFile={} ('{}') -> {}".format(
+                o["media_type"], o["idMedia"], o["idFile"], o["type_name"], o["reason"]
+            ))
+
+        show_text_dialog("Duplicates & Orphans Preview", "\n".join(preview_lines))
         if is_kodi():
             import xbmc
             xbmc.sleep(200)
 
+        total_actions = len(movie_groups) + len(ep_groups) + len(orphans)
         choice = show_select_dialog(
-            "Group {} Duplicate Movies?".format(len(groups)),
+            "Apply {} Cleanup/Merge Item(s)?".format(total_actions),
             [
-                "Merge {} Duplicate Groups in {}".format(len(groups), db_label),
+                "Apply Changes to {} (Backup First)".format(db_label),
                 "Cancel"
             ]
         )
         if choice != 0:
             return
 
-        merged_movies, merged_files, backup_info = group_duplicate_movies(
-            adapter, groups, retention=settings.backup_retention
-        )
+        m_merged = e_merged = o_cleaned = 0
+        bak_labels = []
+        if movie_groups:
+            m_merged, _, b1 = group_duplicate_movies(adapter, movie_groups, retention=settings.backup_retention)
+            if b1:
+                bak_labels.append(b1.label)
+        if ep_groups:
+            e_merged, _, b2 = group_duplicate_episodes(adapter, ep_groups, retention=settings.backup_retention)
+            if b2:
+                bak_labels.append(b2.label)
+        if orphans:
+            # Re-query orphans in case duplicate merge already cleaned any
+            fresh_orphans = find_orphaned_videoversions(adapter)
+            if fresh_orphans:
+                o_cleaned, b3 = clean_orphaned_videoversions(adapter, fresh_orphans, retention=settings.backup_retention)
+                if b3:
+                    bak_labels.append(b3.label)
 
         report_lines = [
-            "=== Group Duplicate Movies: Complete ===",
+            "=== Group Duplicates & Clean Orphans: Complete ===",
             "Database: {}".format(db_label),
-            "Movie groups merged: {}".format(merged_movies),
-            "Files linked as versions: {}".format(merged_files),
-            "Backup: {}".format(backup_info.label if backup_info else "None"),
+            "Movie groups merged: {}".format(m_merged),
+            "Episode groups merged: {}".format(e_merged),
+            "Orphaned version rows deleted: {}".format(o_cleaned),
+            "Backup(s): {}".format(", ".join(bak_labels) if bak_labels else "None"),
             "--------------------------------------------------",
             ""
-        ] + [
-            u"• {} ({} files)".format(g.title, 1 + len(g.secondaries))
-            for g in groups
-        ]
+        ] + preview_lines[6:]
         log_path = write_run_log(report_lines)
         if log_path:
-            report_lines.insert(5, "Log file: {}".format(log_path))
+            report_lines.insert(6, "Log file: {}".format(log_path))
 
-        show_text_dialog("Grouping Complete", "\n".join(report_lines))
-        show_notification("Metadata Updatarr", "Grouped {} duplicate movies".format(merged_movies))
+        show_text_dialog("Duplicates & Orphans Summary", "\n".join(report_lines))
+        show_notification(
+            "Metadata Updatarr",
+            "Merged {}M/{}E, cleaned {} orphans".format(m_merged, e_merged, o_cleaned)
+        )
         if is_kodi():
             import xbmc
             xbmc.executebuiltin("Container.Refresh")
     except Exception as e:
-        log("Error grouping duplicate movies: {}".format(e), "error")
-        show_ok_dialog("Grouping Failed", "An error occurred while grouping duplicate movies:\n{}".format(e))
+        log("Error grouping duplicates / cleaning orphans: {}".format(e), "error")
+        show_ok_dialog("Operation Failed", "An error occurred:\n{}".format(e))
     finally:
         adapter.close()
 
@@ -603,15 +818,51 @@ def run_view_logs():
         show_ok_dialog("Error", "Could not read log file:\n{}".format(e))
 
 
-def run_missing_metadata_scan(dry_run=False, scope=None, force_full=False):
+def _sync_extra_metadata_schemas(
+    settings, extra_configs, include_seasons, include_movies, include_tvshows, include_episodes, include_sets, force_full
+):
+    """Apply missing metadata updates to secondary MariaDB schemas when multi-schema sync is enabled."""
+    synced_msgs = []
+    for cfg in extra_configs:
+        adapter = None
+        try:
+            adapter = get_adapter_for_config(cfg)
+            adapter.connect()
+            db_lbl = adapter.get_display_name()
+            upd = MetadataUpdater(adapter, settings)
+            _, mchanges = upd.scan_missing_metadata(
+                include_seasons=include_seasons,
+                include_movies=include_movies,
+                include_tvshows=include_tvshows,
+                include_episodes=include_episodes,
+                include_sets=include_sets,
+                force_full=force_full,
+                preserve_nfo_cache=True
+            )
+            if mchanges:
+                mapplied, _ = upd.apply_metadata_changes(mchanges)
+                synced_msgs.append("{}: {} updated".format(db_lbl, mapplied))
+            else:
+                synced_msgs.append("{}: up to date".format(db_lbl))
+        except Exception as e:
+            log("Secondary schema metadata sync error on {}: {}".format(cfg, e), "warning")
+            synced_msgs.append("{}: error ({})".format(cfg.name, e))
+        finally:
+            if adapter:
+                adapter.close()
+    return synced_msgs
+
+
+def run_missing_metadata_scan(dry_run=False, scope=None, force_full=False, preserve_nfo_cache=False):
     settings = AddonSettings()
 
     if scope is None:
         scope_options = [
-            "Seasons Only (Plots & Names - Fast)",
-            "Movies Only (Metadata + Media Info)",
-            "TV Shows Only (Plots, MPAA, Genres, Studios, Cast)",
-            "Episodes Only (Plots, Runtime, Media Info)",
+            "Seasons Only (Plots, Names & Art - Fast)",
+            "Movies Only (Metadata, Crew, Art & Media Info)",
+            "Movie Sets Only (Collection Plots & Art)",
+            "TV Shows Only (Plots, Local Age Ratings, Genres, Studios, Cast & Art)",
+            "Episodes Only (Titles, Plots, Runtime, Crew, Stills & Media Info)",
             "All Missing Metadata (Incremental)",
             "All Missing Metadata (Full Rescan)"
         ]
@@ -624,19 +875,23 @@ def run_missing_metadata_scan(dry_run=False, scope=None, force_full=False):
         scope_map = {
             0: ("seasons", False),
             1: ("movies", False),
-            2: ("tvshows", False),
-            3: ("episodes", False),
-            4: ("all", False),
-            5: ("all", True),
+            2: ("sets", False),
+            3: ("tvshows", False),
+            4: ("episodes", False),
+            5: ("all", False),
+            6: ("all", True),
         }
         scope, force_full = scope_map[s_idx]
 
     include_seasons = scope in ("all", "seasons")
     include_movies = scope in ("all", "movies") and (scope == "movies" or getattr(settings, "update_missing_movie_plots", True))
+    include_sets = scope in ("all", "sets") and (scope == "sets" or getattr(settings, "update_missing_set_metadata", True))
     include_tvshows = scope in ("all", "tvshows") and (scope == "tvshows" or getattr(settings, "update_missing_tv_metadata", True))
     include_episodes = scope in ("all", "episodes") and (scope == "episodes" or getattr(settings, "update_missing_tv_metadata", True))
 
-    config = resolve_database_config(settings)
+    configs = resolve_target_database_configs(settings) if not dry_run else [resolve_database_config(settings)]
+    config = configs[0]
+    extra_configs = configs[1:]
     log("Resolved DB configuration for missing metadata (scope={}): {}".format(scope, config))
 
     try:
@@ -671,14 +926,23 @@ def run_missing_metadata_scan(dry_run=False, scope=None, force_full=False):
             include_movies=include_movies,
             include_tvshows=include_tvshows,
             include_episodes=include_episodes,
-            force_full=force_full
+            include_sets=include_sets,
+            force_full=force_full,
+            preserve_nfo_cache=preserve_nfo_cache
         )
     finally:
         progress.close()
 
     if not changes:
         adapter.close()
-        show_ok_dialog("Missing Metadata", "No missing metadata found in {}!".format(db_label))
+        extra_note = ""
+        if extra_configs and not dry_run:
+            extra_res = _sync_extra_metadata_schemas(
+                settings, extra_configs, include_seasons, include_movies, include_tvshows, include_episodes, include_sets, force_full
+            )
+            if extra_res:
+                extra_note = "\n\nSecondary schemas:\n" + "\n".join(extra_res)
+        show_ok_dialog("Missing Metadata", "No missing metadata found in {}!{}".format(db_label, extra_note))
         return
 
     preview_lines = [
@@ -745,6 +1009,10 @@ def run_missing_metadata_scan(dry_run=False, scope=None, force_full=False):
 
         show_text_dialog("Metadata Update Summary", "\n".join(report_lines))
         show_notification("Metadata Updatarr", "Updated {} metadata item(s)".format(applied))
+        if extra_configs:
+            _sync_extra_metadata_schemas(
+                settings, extra_configs, include_seasons, include_movies, include_tvshows, include_episodes, include_sets, force_full
+            )
         if is_kodi():
             import xbmc
             xbmc.executebuiltin("Container.Refresh")
@@ -757,8 +1025,8 @@ def run_missing_metadata_scan(dry_run=False, scope=None, force_full=False):
 
 
 def run_all_updatarr():
-    run_scan_and_update(dry_run=False, force_full=False)
-    run_missing_metadata_scan(dry_run=False, scope="all", force_full=False)
+    run_scan_and_update(dry_run=False, force_full=False, preserve_nfo_cache=False)
+    run_missing_metadata_scan(dry_run=False, scope="all", force_full=False, preserve_nfo_cache=True)
 
 
 def run_test_db_connection():
@@ -795,6 +1063,286 @@ def run_test_db_connection():
         )
 
 
+def run_manage_excluded_paths():
+    settings = AddonSettings()
+    config = resolve_database_config(settings)
+    root_candidates = []
+    try:
+        adapter = get_adapter_for_config(config)
+        adapter.connect()
+        rows = adapter.query(
+            "SELECT DISTINCT p.strPath FROM path p "
+            "WHERE p.idParentPath IS NULL OR p.idParentPath = 0 ORDER BY p.strPath ASC"
+        )
+        if not rows:
+            rows = adapter.query("SELECT DISTINCT strPath FROM path ORDER BY strPath ASC LIMIT 50")
+        root_candidates = [r["strPath"].strip() for r in rows if r.get("strPath")]
+        adapter.close()
+    except Exception as e:
+        log("Could not load root paths from DB: {}".format(e), "debug")
+
+    while True:
+        saved = load_saved_excluded_paths()
+        saved_norm = {s.replace("\\", "/").rstrip("/").lower(): s for s in saved}
+        all_paths = list(root_candidates)
+        for s in saved:
+            k = s.replace("\\", "/").rstrip("/").lower()
+            if all(p.replace("\\", "/").rstrip("/").lower() != k for p in all_paths):
+                all_paths.append(s)
+
+        options = ["+ Add custom excluded path or folder name..."]
+        if saved:
+            options.append("Clear all saved exclusions ({})".format(len(saved)))
+        base_offset = len(options)
+
+        for p in all_paths:
+            pk = p.replace("\\", "/").rstrip("/").lower()
+            tag = "[EXCLUDED] " if pk in saved_norm else "[INCLUDED] "
+            options.append(tag + p)
+
+        idx = show_select_dialog("Manage Excluded Library Paths", options)
+        if idx < 0:
+            break
+        if idx == 0:
+            if is_kodi():
+                import xbmcgui
+                custom = xbmcgui.Dialog().input("Enter path prefix or folder name to exclude")
+                if custom and custom.strip():
+                    saved.append(custom.strip())
+                    save_excluded_paths(saved)
+                    show_notification("Metadata Updatarr", "Excluded: {}".format(custom.strip()))
+            else:
+                break
+        elif saved and idx == 1:
+            if show_yesno_dialog("Clear Exclusions", "Remove all {} saved path exclusions?".format(len(saved))):
+                save_excluded_paths([])
+                show_notification("Metadata Updatarr", "Cleared saved path exclusions")
+        else:
+            chosen = all_paths[idx - base_offset]
+            ck = chosen.replace("\\", "/").rstrip("/").lower()
+            if ck in saved_norm:
+                new_saved = [s for s in saved if s.replace("\\", "/").rstrip("/").lower() != ck]
+                save_excluded_paths(new_saved)
+                show_notification("Metadata Updatarr", "Included: {}".format(chosen))
+            else:
+                saved.append(chosen)
+                save_excluded_paths(saved)
+                show_notification("Metadata Updatarr", "Excluded: {}".format(chosen))
+
+
+def run_repair_broken_artwork():
+    settings = AddonSettings()
+    config = resolve_database_config(settings)
+    try:
+        adapter = get_adapter_for_config(config)
+        adapter.connect()
+    except Exception as e:
+        log("Broken art scan DB connection failed: {}".format(e), "error")
+        show_ok_dialog("Connection Error", "Could not connect to database:\n{}".format(e))
+        return
+
+    db_label = adapter.get_display_name()
+    progress = ProgressDialog("Metadata Updatarr", "Scanning remote artwork URLs in {}...".format(db_label))
+
+    def on_art_progress(cur, tot, msg):
+        pct = (float(cur) / float(tot)) * 100 if tot > 0 else 0
+        progress.update(pct, msg)
+        return progress.is_canceled()
+
+    try:
+        broken_items, checked_urls = scan_broken_artwork(
+            adapter, settings=settings, progress_callback=on_art_progress
+        )
+        progress.close()
+
+        if not broken_items:
+            show_ok_dialog(
+                "Artwork Health Check",
+                "Checked {} unique remote artwork URL(s) in {}:\nNo broken (404/410) artwork links found!".format(
+                    checked_urls, db_label
+                )
+            )
+            return
+
+        resolvable = [it for it in broken_items if it.get("new_url")]
+        unresolvable = [it for it in broken_items if not it.get("new_url")]
+
+        preview_lines = [
+            "=== Broken Artwork (404/410) Scan: {} ===".format(db_label),
+            "Unique remote URLs checked: {}".format(checked_urls),
+            "Broken artwork entries found: {}".format(len(broken_items)),
+            "Live replacements found: {}".format(len(resolvable)),
+            "Unresolvable dead links: {}".format(len(unresolvable)),
+            "--------------------------------------------------",
+            ""
+        ]
+        for it in broken_items:
+            status_str = "HTTP {}".format(it["status_code"])
+            if it.get("new_url"):
+                fix_str = "Replace via {} -> {}".format(it["source"], it["new_url"])
+            else:
+                fix_str = "No replacement found"
+            preview_lines.append(u"- [{}] {} ({}) [{}]\n  Dead: {}\n  Action: {}\n".format(
+                it["media_type"], it["label"], it["art_type"], status_str, it["dead_url"], fix_str
+            ))
+
+        show_text_dialog("Broken Artwork Preview", "\n".join(preview_lines))
+        if is_kodi():
+            import xbmc
+            xbmc.sleep(200)
+
+        action_opts = []
+        action_modes = []
+        if resolvable:
+            action_opts.append("Replace {} Broken Art Link(s) Only (Backup First)".format(len(resolvable)))
+            action_modes.append(False)
+        if unresolvable:
+            action_opts.append(
+                "Replace Resolved ({}) + Remove {} Dead Unresolvable Link(s)".format(
+                    len(resolvable), len(unresolvable)
+                )
+            )
+            action_modes.append(True)
+        action_opts.append("Cancel")
+
+        c_idx = show_select_dialog("Repair Broken Artwork?", action_opts)
+        if c_idx < 0 or c_idx >= len(action_modes):
+            return
+
+        remove_dead = action_modes[c_idx]
+        replaced_cnt, removed_cnt, backup_info = repair_broken_artwork(
+            adapter,
+            broken_items=broken_items,
+            remove_unresolvable=remove_dead,
+            retention=settings.backup_retention
+        )
+
+        report_lines = [
+            "=== Broken Artwork Repair Summary ===",
+            "Database: {}".format(db_label),
+            "Artwork links replaced: {}".format(replaced_cnt),
+            "Dead links removed: {}".format(removed_cnt),
+            "Backup: {}".format(backup_info.label if backup_info else "None"),
+            "--------------------------------------------------",
+            ""
+        ] + preview_lines[7:]
+        log_path = write_run_log(report_lines)
+        if log_path:
+            report_lines.insert(5, "Log file: {}".format(log_path))
+
+        show_text_dialog("Artwork Repair Summary", "\n".join(report_lines))
+        show_notification(
+            "Metadata Updatarr",
+            "Repaired {} art link(s), removed {} dead".format(replaced_cnt, removed_cnt)
+        )
+        if is_kodi():
+            import xbmc
+            xbmc.executebuiltin("Container.Refresh")
+    except Exception as e:
+        progress.close()
+        log("Error scanning/repairing broken artwork: {}".format(e), "error")
+        show_ok_dialog("Artwork Repair Error", "An error occurred:\n{}".format(e))
+    finally:
+        adapter.close()
+
+
+def run_manage_custom_mappings():
+    """Interactive GUI editor for `custom_mappings.json` (`rename` and `ignore` rules)."""
+    while True:
+        raw = get_raw_custom_mappings()
+        renames = dict(raw.get("rename") or {})
+        ignores = list(raw.get("ignore") or [])
+
+        options = [
+            "+ Add Rename Rule (Raw Edition -> Display Name)...",
+            "+ Add Ignored Edition Token...",
+        ]
+        entries = []
+        for k in sorted(renames.keys(), key=lambda s: s.lower()):
+            options.append("[RENAME] '{}' -> '{}'".format(k, renames[k]))
+            entries.append(("rename", k))
+        for tok in sorted(ignores, key=lambda s: s.lower()):
+            options.append("[IGNORE] '{}'".format(tok))
+            entries.append(("ignore", tok))
+
+        has_clear = bool(entries)
+        if has_clear:
+            options.append("Clear All Custom Mappings ({})".format(len(entries)))
+
+        idx = show_select_dialog("Manage Custom Version Mappings", options)
+        if idx < 0:
+            break
+
+        if idx == 0:
+            src_tok = (show_input_dialog("Enter raw edition text to match (e.g. Hybrid)") or "").strip()
+            if not src_tok:
+                continue
+            dst_lbl = (show_input_dialog("Enter target version label for '{}'".format(src_tok)) or "").strip()
+            if not dst_lbl:
+                continue
+            renames[src_tok] = dst_lbl
+            save_custom_mappings(renames, ignores)
+            show_notification("Metadata Updatarr", "Mapped '{}' -> '{}'".format(src_tok, dst_lbl))
+        elif idx == 1:
+            ig_tok = (show_input_dialog("Enter edition token to ignore (e.g. Proper)") or "").strip()
+            if not ig_tok:
+                continue
+            if all(x.lower() != ig_tok.lower() for x in ignores):
+                ignores.append(ig_tok)
+            save_custom_mappings(renames, ignores)
+            show_notification("Metadata Updatarr", "Ignored token: '{}'".format(ig_tok))
+        elif has_clear and idx == len(options) - 1:
+            if show_yesno_dialog("Clear Custom Mappings", "Remove all {} custom version rules?".format(len(entries))):
+                save_custom_mappings({}, [])
+                show_notification("Metadata Updatarr", "Cleared custom mappings")
+        else:
+            kind, key = entries[idx - 2]
+            if kind == "rename":
+                act = show_select_dialog(
+                    "Rule: '{}' -> '{}'".format(key, renames[key]),
+                    ["Edit Target Label", "Delete Rule", "Cancel"]
+                )
+                if act == 0:
+                    new_lbl = (show_input_dialog("New target label for '{}'".format(key), renames[key]) or "").strip()
+                    if new_lbl:
+                        renames[key] = new_lbl
+                        save_custom_mappings(renames, ignores)
+                        show_notification("Metadata Updatarr", "Updated '{}'".format(key))
+                elif act == 1:
+                    renames.pop(key, None)
+                    save_custom_mappings(renames, ignores)
+                    show_notification("Metadata Updatarr", "Deleted rule '{}'".format(key))
+            else:
+                if show_yesno_dialog("Delete Ignored Token", "Stop ignoring '{}'?".format(key)):
+                    ignores = [x for x in ignores if x != key]
+                    save_custom_mappings(renames, ignores)
+                    show_notification("Metadata Updatarr", "Removed '{}'".format(key))
+
+
+def run_library_diagnostics():
+    settings = AddonSettings()
+    config = resolve_database_config(settings)
+    try:
+        adapter = get_adapter_for_config(config)
+        adapter.connect()
+    except Exception as e:
+        log("Diagnostics DB connection failed: {}".format(e), "error")
+        show_ok_dialog("Connection Error", "Could not connect to database:\n{}".format(e))
+        return
+
+    progress = ProgressDialog("Metadata Updatarr", "Analyzing library health & quotas...")
+    try:
+        lines = build_diagnostics_report(adapter, settings)
+        progress.close()
+        show_text_dialog("Library Health & Quota Dashboard", "\n".join(lines))
+    except Exception as e:
+        progress.close()
+        log("Error generating diagnostics report: {}".format(e), "error")
+        show_ok_dialog("Diagnostics Error", "Could not generate report:\n{}".format(e))
+    finally:
+        adapter.close()
+
+
 def open_settings():
     addon = get_addon()
     if addon:
@@ -825,11 +1373,20 @@ def main():
     elif "--defaults" in args or "action=defaults" in args:
         run_manage_default_versions()
         return
+    elif "--auto-defaults" in args or "action=autodefaults" in args:
+        run_auto_default_versions()
+        return
     elif "--normalize" in args or "action=normalize" in args:
         run_normalize_db_labels()
         return
     elif "--group-duplicates" in args or "action=groupduplicates" in args:
         run_group_duplicates()
+        return
+    elif "--repair-art" in args or "action=repairart" in args:
+        run_repair_broken_artwork()
+        return
+    elif "--mappings" in args or "action=mappings" in args:
+        run_manage_custom_mappings()
         return
     elif "--switch-db" in args or "action=switchdb" in args:
         run_switch_database()
@@ -846,6 +1403,12 @@ def main():
     elif "--test-db" in args or "action=testdb" in args:
         run_test_db_connection()
         return
+    elif "--excluded-paths" in args or "action=excludedpaths" in args:
+        run_manage_excluded_paths()
+        return
+    elif "--status" in args or "action=status" in args:
+        run_library_diagnostics()
+        return
 
     # Interactive GUI Menu
     menu_options = [
@@ -854,10 +1417,15 @@ def main():
         "Video Versions: Full Rescan & Update",
         "Video Versions: Dry Run (Preview Changes)",
         "Video Versions: Manage Default Versions",
+        "Video Versions: Auto-Select Preferred Defaults",
         "Video Versions: Normalize Labels in DB",
-        "Video Versions: Group Duplicate Movies",
-        "Missing Metadata: Scan & Update (Seasons + Movies)",
+        "Video Versions: Group Duplicates & Clean Orphans",
+        "Missing Metadata: Scan & Update",
         "Missing Metadata: Dry Run (Preview)",
+        "Artwork: Scan & Repair Broken (404) Links",
+        "Library Health & Quota Dashboard",
+        "Manage Custom Version Mappings",
+        "Manage Excluded Library Paths",
         "Switch Target Database",
         "View Run Logs",
         "Create Database Backup",
@@ -877,22 +1445,32 @@ def main():
     elif choice == 4:
         run_manage_default_versions()
     elif choice == 5:
-        run_normalize_db_labels()
+        run_auto_default_versions()
     elif choice == 6:
-        run_group_duplicates()
+        run_normalize_db_labels()
     elif choice == 7:
-        run_missing_metadata_scan(dry_run=False)
+        run_group_duplicates()
     elif choice == 8:
-        run_missing_metadata_scan(dry_run=True)
+        run_missing_metadata_scan(dry_run=False)
     elif choice == 9:
-        run_switch_database()
+        run_missing_metadata_scan(dry_run=True)
     elif choice == 10:
-        run_view_logs()
+        run_repair_broken_artwork()
     elif choice == 11:
-        run_manual_backup()
+        run_library_diagnostics()
     elif choice == 12:
-        run_restore()
+        run_manage_custom_mappings()
     elif choice == 13:
+        run_manage_excluded_paths()
+    elif choice == 14:
+        run_switch_database()
+    elif choice == 15:
+        run_view_logs()
+    elif choice == 16:
+        run_manual_backup()
+    elif choice == 17:
+        run_restore()
+    elif choice == 18:
         open_settings()
 
 

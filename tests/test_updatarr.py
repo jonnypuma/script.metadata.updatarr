@@ -775,5 +775,831 @@ class TestMissingMetadataUpdater(unittest.TestCase):
         self.assertEqual(len(actors), 1)
 
 
+class TestMetaMenderEnhancements(unittest.TestCase):
+    def setUp(self):
+        self.temp_dir = tempfile.mkdtemp()
+        self.db_path = os.path.join(self.temp_dir, "MyVideos154.db")
+        self.mov_dir = os.path.join(self.temp_dir, "Movies", "Dune")
+        self.home_dir = os.path.join(self.temp_dir, "Home Videos", "Vacation")
+        self.show_dir = os.path.join(self.temp_dir, "TV", "Severance")
+        os.makedirs(self.mov_dir, exist_ok=True)
+        os.makedirs(self.home_dir, exist_ok=True)
+        os.makedirs(self.show_dir, exist_ok=True)
+
+        conn = sqlite3.connect(self.db_path)
+        cur = conn.cursor()
+        cur.execute("CREATE TABLE path (idPath INT PRIMARY KEY, strPath TEXT, idParentPath INT);")
+        cur.execute("CREATE TABLE files (idFile INT PRIMARY KEY, idPath INT, strFilename TEXT, playCount INT, lastPlayed TEXT);")
+        cur.execute(
+            "CREATE TABLE movie (idMovie INT PRIMARY KEY, idFile INT, idSet INT, c00 TEXT, c01 TEXT, c03 TEXT, "
+            "c06 TEXT, c11 TEXT, c12 TEXT, c14 TEXT, c15 TEXT, c18 TEXT);"
+        )
+        cur.execute("CREATE TABLE sets (idSet INT PRIMARY KEY, strSet TEXT, strOverview TEXT);")
+        cur.execute("CREATE TABLE tvshow (idShow INT PRIMARY KEY, c00 TEXT, c01 TEXT, c08 TEXT, c13 TEXT, c14 TEXT);")
+        cur.execute(
+            "CREATE TABLE episode (idEpisode INT PRIMARY KEY, idFile INT, idShow INT, c00 TEXT, c01 TEXT, "
+            "c04 TEXT, c09 TEXT, c10 TEXT, c12 TEXT, c13 TEXT);"
+        )
+        cur.execute("CREATE TABLE tvshowlinkpath (idShow INT, idPath INT);")
+        cur.execute("CREATE TABLE seasons (idSeason INT PRIMARY KEY, idShow INT, season INT, name TEXT, userrating INT, plot TEXT);")
+        cur.execute("CREATE TABLE uniqueid (uniqueid_id INT PRIMARY KEY, media_id INT, media_type TEXT, value TEXT, type TEXT);")
+        cur.execute("CREATE TABLE actor (actor_id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT, art_urls TEXT);")
+        cur.execute("CREATE TABLE actor_link (actor_id INT, media_id INT, media_type TEXT, role TEXT, cast_order INT);")
+        cur.execute("CREATE TABLE director_link (actor_id INT, media_id INT, media_type TEXT);")
+        cur.execute("CREATE TABLE writer_link (actor_id INT, media_id INT, media_type TEXT);")
+        cur.execute("CREATE TABLE art (art_id INTEGER PRIMARY KEY AUTOINCREMENT, media_id INT, media_type TEXT, type TEXT, url TEXT);")
+        cur.execute("CREATE TABLE videoversion (idFile INT PRIMARY KEY, idMedia INT, media_type TEXT, itemType INT, idType INT);")
+        cur.execute("CREATE TABLE videoversiontype (id INT PRIMARY KEY, name TEXT, owner INT, itemType INT);")
+
+        cur.execute("INSERT INTO path VALUES (1, ?, 0);", (self.mov_dir + os.sep,))
+        cur.execute("INSERT INTO path VALUES (2, ?, 0);", (self.home_dir + os.sep,))
+        cur.execute("INSERT INTO path VALUES (3, ?, 0);", (self.show_dir + os.sep,))
+
+        cur.execute("INSERT INTO sets VALUES (5, 'Dune Collection', '');")
+        cur.execute("INSERT INTO files VALUES (10, 1, 'Dune.2021.mkv', 0, NULL);")
+        cur.execute(
+            "INSERT INTO movie VALUES (1, 10, 5, 'Dune', 'Plot ok', 'Tagline ok', '', '9300', 'Rated PG-13', 'Sci-Fi', '', 'Legendary');"
+        )
+        cur.execute("INSERT INTO uniqueid VALUES (1, 1, 'movie', '438631', 'tmdb');")
+
+        # Excluded Home Videos movie (should be ignored)
+        cur.execute("INSERT INTO files VALUES (11, 2, 'Beach.Directors.Cut.mkv', 0, NULL);")
+        cur.execute("INSERT INTO movie VALUES (2, 11, NULL, 'Beach Trip', '', '', '', '', '', '', '', '');")
+
+        # TV show + Episode with placeholder title 'Episode 1' and auto-generated video thumb
+        cur.execute("INSERT INTO tvshow VALUES (3, 'Severance', 'Work-life split.', 'Drama', 'US:TV-MA', 'Apple TV+');")
+        cur.execute("INSERT INTO tvshowlinkpath VALUES (3, 3);")
+        cur.execute("INSERT INTO uniqueid VALUES (2, 3, 'tvshow', '95396', 'tmdb');")
+        cur.execute("INSERT INTO actor VALUES (1, 'Adam Scott', '');")
+        cur.execute("INSERT INTO actor_link VALUES (1, 3, 'tvshow', 'Mark', 0);")
+        cur.execute("INSERT INTO actor_link VALUES (1, 1, 'movie', 'Cameo', 0);")
+
+        cur.execute("INSERT INTO files VALUES (12, 3, 'Severance.S01E01.mkv', 0, NULL);")
+        cur.execute("INSERT INTO episode VALUES (30, 12, 3, 'Episode 1', '', '', '3400', '', '1', '1');")
+        cur.execute("INSERT INTO art (media_id, media_type, type, url) VALUES (30, 'episode', 'thumb', 'image://video@smb%3a%2f%2fserver%2fSeverance.S01E01.mkv/');")
+
+        conn.commit()
+        conn.close()
+
+        self.adapter = SQLiteAdapter(self.db_path)
+        self.adapter.connect()
+        self.addon_data_dir = os.path.join(self.temp_dir, "addon_data")
+        self.p_bak = patch("lib.backup_manager.translate_path", return_value=os.path.join(self.temp_dir, "backups"))
+        self.p_meta = patch("lib.metadata_updater.translate_path", return_value=self.addon_data_dir)
+        self.p_aud = patch("lib.audit_manager._addon_data_dir", return_value=self.addon_data_dir)
+        self.p_pf = patch("lib.path_filter.translate_path", return_value=self.addon_data_dir)
+        self.p_bak.start()
+        self.p_meta.start()
+        self.p_aud.start()
+        self.p_pf.start()
+
+    def tearDown(self):
+        self.p_pf.stop()
+        self.p_aud.stop()
+        self.p_meta.stop()
+        self.p_bak.stop()
+        self.adapter.close()
+        shutil.rmtree(self.temp_dir)
+
+    def test_country_certifications_and_fallback_language(self):
+        from lib.tmdbhelper_client import TMDbFallbackClient, is_foreign_certification
+
+        client_dk = TMDbFallbackClient(
+            api_key="dummy", language="da-DK", fallback_language="en-US", cert_country="DK"
+        )
+        # 1. Exact DK release_date certification + primary missing -> English translation fallback
+        fake_movie = {
+            "overview": "",
+            "tagline": "",
+            "runtime": 155,
+            "genres": [{"name": "Sci-Fi"}],
+            "production_companies": [{"name": "Legendary"}],
+            "belongs_to_collection": {"id": 726871, "name": "Dune Samling"},
+            "poster_path": "/dune_poster.jpg",
+            "backdrop_path": "/dune_fanart.jpg",
+            "images": {"logos": [{"iso_639_1": "en", "file_path": "/dune_logo.png"}]},
+            "release_dates": {
+                "results": [
+                    {"iso_3166_1": "US", "release_dates": [{"type": 3, "certification": "PG-13"}]},
+                    {"iso_3166_1": "DK", "release_dates": [{"type": 3, "certification": "11"}]},
+                ]
+            },
+            "credits": {
+                "cast": [{"name": "Timothée Chalamet", "character": "Paul", "order": 0, "profile_path": "/tim.jpg"}],
+                "crew": [
+                    {"name": "Denis Villeneuve", "job": "Director", "department": "Directing", "profile_path": "/denis.jpg"},
+                    {"name": "Jon Spaihts", "job": "Screenplay", "department": "Writing", "profile_path": None},
+                ],
+            },
+            "translations": {
+                "translations": [
+                    {"iso_639_1": "en", "iso_3166_1": "US", "data": {"overview": "Fallback English overview.", "tagline": "Beyond fear."}}
+                ]
+            },
+        }
+        with patch.object(client_dk, "_request_json", return_value=fake_movie):
+            md = client_dk.get_movie_details("438631")
+            self.assertEqual(md["mpaa"], "DK:11")
+            self.assertEqual(md["plot"], "Fallback English overview.")
+            self.assertEqual(md["tagline"], "Beyond fear.")
+            self.assertEqual(md["directors"][0]["name"], "Denis Villeneuve")
+            self.assertEqual(md["writers"][0]["name"], "Jon Spaihts")
+            self.assertTrue(md["art"]["clearlogo"].endswith("/dune_logo.png"))
+            self.assertEqual(md["collection_id"], "726871")
+
+        # 2. Neighbor-country conversion when DK is absent (PG-13 -> age 13 -> DK:11; DE -> FSK 12)
+        only_us = {"release_dates": {"results": [{"iso_3166_1": "US", "release_dates": [{"type": 3, "certification": "PG-13"}]}]}}
+        self.assertEqual(client_dk._extract_movie_mpaa(only_us), "DK:11")
+        client_de = TMDbFallbackClient(api_key="dummy", cert_country="DE")
+        self.assertEqual(client_de._extract_movie_mpaa(only_us), "FSK 12")
+        self.assertTrue(is_foreign_certification("Rated PG-13", "DK"))
+        self.assertFalse(is_foreign_certification("DK:11", "DK"))
+
+    def test_sets_crew_art_placeholder_episodes_exclusions_and_audit_locks(self):
+        from lib.config import AddonSettings
+        from lib.metadata_updater import MetadataUpdater
+        from lib.audit_manager import FieldLockManager, AuditManager
+
+        settings = AddonSettings()
+        settings.excluded_paths = "Home Videos"
+        settings.certification_country = "DK"
+        settings.replace_foreign_certifications = True
+        settings.update_missing_set_metadata = True
+        settings.update_placeholder_episode_titles = True
+        settings.update_missing_crew = True
+        settings.update_missing_artwork = True
+        settings.replace_autogenerated_episode_thumbs = True
+        settings.omdb_fallback_enabled = False
+
+        updater = MetadataUpdater(self.adapter, settings)
+
+        fake_mov_td = {
+            "plot": "Plot ok",
+            "tagline": "Tagline ok",
+            "runtime_sec": "9300",
+            "mpaa": "DK:11",
+            "genres": ["Sci-Fi"],
+            "studios": ["Legendary"],
+            "cast": [],
+            "directors": [{"name": "Denis Villeneuve", "thumb": ""}],
+            "writers": [{"name": "Jon Spaihts", "thumb": ""}],
+            "art": {"poster": "https://image.tmdb.org/t/p/original/p.jpg", "fanart": "https://image.tmdb.org/t/p/original/f.jpg", "clearlogo": "https://image.tmdb.org/t/p/original/l.png"},
+            "collection_id": "726871",
+            "collection_name": "Dune Collection",
+        }
+        fake_coll_td = {
+            "name": "Dune Collection",
+            "overview": "Epic Arrakis saga.",
+            "art": {"poster": "https://image.tmdb.org/t/p/original/set_p.jpg", "fanart": "https://image.tmdb.org/t/p/original/set_f.jpg"},
+        }
+        fake_tv_td = {
+            "plot": "Work-life split.",
+            "mpaa": "DK:15",
+            "genres": ["Drama"],
+            "studios": ["Apple TV+"],
+            "cast": [],
+            "art": {"poster": "https://image.tmdb.org/t/p/original/tv_p.jpg"},
+        }
+        fake_ep_td = {
+            "title": "Good News About Hell",
+            "plot": "Mark is promoted to department chief.",
+            "runtime_sec": "3400",
+            "cast": [],
+            "directors": [{"name": "Ben Stiller", "thumb": ""}],
+            "writers": [{"name": "Dan Erickson", "thumb": ""}],
+            "art": {"thumb": "https://image.tmdb.org/t/p/original/ep_clean.jpg"},
+        }
+
+        with patch.object(updater.tmdb, "is_available", return_value=True), \
+             patch.object(updater.tmdb, "get_movie_details", return_value=fake_mov_td), \
+             patch.object(updater.tmdb, "get_collection_details", return_value=fake_coll_td), \
+             patch.object(updater.tmdb, "get_tvshow_details", return_value=fake_tv_td), \
+             patch.object(updater.tmdb, "get_episode_details", return_value=fake_ep_td):
+
+            total, changes = updater.scan_missing_metadata(force_full=True)
+            # Home Videos movie (idMovie=2) must be excluded! Remaining: Dune (1), Dune Set (5), Severance (3), Ep (30) = 4
+            self.assertEqual(total, 4)
+            self.assertEqual(len(changes), 4)
+
+            applied, _ = updater.apply_metadata_changes(changes)
+            self.assertEqual(applied, 4)
+
+        # Verify movie localized MPAA + crew + links + art
+        mov = self.adapter.query("SELECT c06, c12, c15 FROM movie WHERE idMovie = 1")[0]
+        self.assertEqual(mov["c12"], "DK:11")
+        self.assertEqual(mov["c15"], "Denis Villeneuve")
+        self.assertEqual(mov["c06"], "Jon Spaihts")
+        self.assertEqual(len(self.adapter.query("SELECT * FROM director_link WHERE media_id = 1 AND media_type = 'movie'")), 1)
+        self.assertEqual(len(self.adapter.query("SELECT * FROM writer_link WHERE media_id = 1 AND media_type = 'movie'")), 1)
+        self.assertEqual(len(self.adapter.query("SELECT * FROM art WHERE media_id = 1 AND media_type = 'movie'")), 3)
+
+        # Verify excluded movie untouched
+        excl_mov = self.adapter.query("SELECT c01 FROM movie WHERE idMovie = 2")[0]
+        self.assertEqual(excl_mov["c01"], "")
+
+        # Verify movie set overview + art
+        srow = self.adapter.query("SELECT strOverview FROM sets WHERE idSet = 5")[0]
+        self.assertEqual(srow["strOverview"], "Epic Arrakis saga.")
+        self.assertEqual(len(self.adapter.query("SELECT * FROM art WHERE media_id = 5 AND media_type = 'set'")), 2)
+
+        # Verify episode placeholder title replaced + crew + auto-generated thumb replaced
+        eprow = self.adapter.query("SELECT c00, c01, c04, c10 FROM episode WHERE idEpisode = 30")[0]
+        self.assertEqual(eprow["c00"], "Good News About Hell")
+        self.assertEqual(eprow["c10"], "Ben Stiller")
+        self.assertEqual(eprow["c04"], "Dan Erickson")
+        ep_art = self.adapter.query("SELECT url FROM art WHERE media_id = 30 AND media_type = 'episode' AND type = 'thumb'")[0]
+        self.assertEqual(ep_art["url"], "https://image.tmdb.org/t/p/original/ep_clean.jpg")
+
+        # Verify AuditManager recorded old -> new MPAA and FieldLockManager prevents future overwrite
+        db_key = self.adapter.get_display_name()
+        audit_mgr = AuditManager(db_key)
+        mov_audit = audit_mgr.get_item_audit("movie", 1)
+        self.assertEqual(mov_audit["fields"]["c12"]["old"], "Rated PG-13")
+        self.assertEqual(mov_audit["fields"]["c12"]["new"], "DK:11")
+
+        # Simulate revert + lock of movie mpaa
+        self.adapter.execute("UPDATE movie SET c12 = 'Rated PG-13' WHERE idMovie = 1")
+        self.adapter.commit()
+        lock_mgr = FieldLockManager(db_key)
+        lock_mgr.lock_fields("movie", 1, ["mpaa"])
+
+        with patch.object(updater.tmdb, "is_available", return_value=True), \
+             patch.object(updater.tmdb, "get_movie_details", return_value=fake_mov_td):
+            _, changes_after_lock = updater.scan_missing_metadata(
+                include_seasons=False, include_movies=True, include_tvshows=False, include_episodes=False, include_sets=False, force_full=True
+            )
+            self.assertEqual(len(changes_after_lock), 0)
+
+
+class TestV030Enhancements(unittest.TestCase):
+    def setUp(self):
+        self.temp_dir = tempfile.mkdtemp()
+        self.db_path = os.path.join(self.temp_dir, "MyVideos154.db")
+        self.addon_data_dir = os.path.join(self.temp_dir, "addon_data")
+        self.mov_dir = os.path.join(self.temp_dir, "Movies")
+        os.makedirs(self.mov_dir, exist_ok=True)
+
+        conn = sqlite3.connect(self.db_path)
+        cur = conn.cursor()
+        cur.execute("CREATE TABLE path (idPath INT PRIMARY KEY, strPath TEXT, idParentPath INT);")
+        cur.execute("CREATE TABLE files (idFile INT PRIMARY KEY, idPath INT, strFilename TEXT, playCount INT, lastPlayed TEXT);")
+        cur.execute(
+            "CREATE TABLE movie (idMovie INT PRIMARY KEY, idFile INT, idSet INT, c00 TEXT, c01 TEXT, c03 TEXT, "
+            "c06 TEXT, c11 TEXT, c12 TEXT, c14 TEXT, c15 TEXT, c18 TEXT, c19 TEXT, c21 TEXT);"
+        )
+        cur.execute("CREATE TABLE sets (idSet INTEGER PRIMARY KEY AUTOINCREMENT, strSet TEXT, strOverview TEXT);")
+        cur.execute("CREATE TABLE uniqueid (uniqueid_id INTEGER PRIMARY KEY AUTOINCREMENT, media_id INT, media_type TEXT, value TEXT, type TEXT);")
+        cur.execute("CREATE TABLE country (country_id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT);")
+        cur.execute("CREATE TABLE country_link (country_id INT, media_id INT, media_type TEXT);")
+        cur.execute("CREATE TABLE actor (actor_id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT, art_urls TEXT);")
+        cur.execute("CREATE TABLE actor_link (actor_id INT, media_id INT, media_type TEXT, role TEXT, cast_order INT);")
+        cur.execute("CREATE TABLE art (art_id INTEGER PRIMARY KEY AUTOINCREMENT, media_id INT, media_type TEXT, type TEXT, url TEXT);")
+        cur.execute("CREATE TABLE videoversion (idFile INT PRIMARY KEY, idMedia INT, media_type TEXT, itemType INT, idType INT);")
+        cur.execute("CREATE TABLE videoversiontype (id INT PRIMARY KEY, name TEXT, owner INT, itemType INT);")
+        cur.execute("INSERT INTO videoversiontype VALUES (40400, 'Standard Edition', 1, 1);")
+        cur.execute("INSERT INTO path VALUES (1, ?, 0);", (self.mov_dir + os.sep,))
+
+        # Two Matrix movies (only imdb IDs, no tmdb IDs, no idSet, missing trailer & country)
+        cur.execute("INSERT INTO files VALUES (1, 1, 'The.Matrix.1999.mkv', 1, NULL);")
+        cur.execute("INSERT INTO files VALUES (2, 1, 'The.Matrix.Reloaded.2003.mkv', 0, NULL);")
+        # Single standalone franchise movie (should NOT auto-create a set when movie_sets_min_two=True)
+        cur.execute("INSERT INTO files VALUES (3, 1, 'John.Wick.2014.mkv', 0, NULL);")
+        # Duplicate entry for The Matrix with orphaned art & actor_link
+        cur.execute("INSERT INTO files VALUES (4, 1, 'The.Matrix.1999.IMAX.mkv', 0, NULL);")
+
+        cur.execute("INSERT INTO movie VALUES (10, 1, 0, 'The Matrix', 'Plot1', 'Tag1', 'Wachowski', '8160', 'Rated R', 'Sci-Fi', 'Wachowski', 'WB', '', '');")
+        cur.execute("INSERT INTO movie VALUES (11, 2, 0, 'The Matrix Reloaded', 'Plot2', 'Tag2', 'Wachowski', '8280', 'Rated R', 'Sci-Fi', 'Wachowski', 'WB', '', '');")
+        cur.execute("INSERT INTO movie VALUES (12, 3, 0, 'John Wick', 'Plot3', 'Tag3', 'Kolstad', '6060', 'Rated R', 'Action', 'Stahelski', 'Lionsgate', '', '');")
+        cur.execute("INSERT INTO movie VALUES (13, 4, 0, 'The Matrix', 'Dup', '', '', '8160', 'Rated R', 'Sci-Fi', '', 'WB', '', '');")
+
+        cur.execute("INSERT INTO uniqueid (media_id, media_type, value, type) VALUES (10, 'movie', 'tt0133093', 'imdb');")
+        cur.execute("INSERT INTO uniqueid (media_id, media_type, value, type) VALUES (11, 'movie', 'tt0234215', 'imdb');")
+        cur.execute("INSERT INTO uniqueid (media_id, media_type, value, type) VALUES (12, 'movie', 'tt2911666', 'imdb');")
+        cur.execute("INSERT INTO uniqueid (media_id, media_type, value, type) VALUES (13, 'movie', 'tt0133093', 'imdb');")
+
+        # Orphaned art & actor_link on duplicate movie 13
+        cur.execute("INSERT INTO actor VALUES (1, 'Keanu Reeves', '');")
+        cur.execute("INSERT INTO actor_link VALUES (1, 10, 'movie', 'Neo', 0);")
+        cur.execute("INSERT INTO actor_link VALUES (1, 11, 'movie', 'Neo', 0);")
+        cur.execute("INSERT INTO actor_link VALUES (1, 12, 'movie', 'Wick', 0);")
+        cur.execute("INSERT INTO actor_link VALUES (1, 13, 'movie', 'Neo', 0);")
+        cur.execute("INSERT INTO art (media_id, media_type, type, url) VALUES (13, 'movie', 'poster', 'https://example.com/dup.jpg');")
+
+        conn.commit()
+        conn.close()
+
+        self.adapter = SQLiteAdapter(self.db_path)
+        self.adapter.connect()
+        self.p_bak = patch("lib.backup_manager.translate_path", return_value=os.path.join(self.temp_dir, "backups"))
+        self.p_meta = patch("lib.metadata_updater.translate_path", return_value=self.addon_data_dir)
+        self.p_aud = patch("lib.audit_manager._addon_data_dir", return_value=self.addon_data_dir)
+        self.p_pf = patch("lib.path_filter.translate_path", return_value=self.addon_data_dir)
+        self.p_svc = patch("service.translate_path", return_value=self.addon_data_dir)
+        self.p_bak.start()
+        self.p_meta.start()
+        self.p_aud.start()
+        self.p_pf.start()
+        self.p_svc.start()
+
+    def tearDown(self):
+        self.p_svc.stop()
+        self.p_pf.stop()
+        self.p_aud.stop()
+        self.p_meta.stop()
+        self.p_bak.stop()
+        self.adapter.close()
+        shutil.rmtree(self.temp_dir)
+
+    def test_season_batching_for_episodes_and_persisted_schedule(self):
+        from lib.tmdbhelper_client import TMDbFallbackClient
+        from service import save_service_state, load_service_state, is_schedule_due
+
+        client = TMDbFallbackClient(api_key="dummy", language="en-US", fallback_language="en-US")
+        fake_season_payload = {
+            "name": "Season 1",
+            "overview": "Season overview",
+            "episodes": [
+                {"episode_number": 1, "name": "Pilot", "overview": "Ep 1 plot", "runtime": 48, "still_path": "/s1.jpg", "crew": [], "guest_stars": []},
+                {"episode_number": 2, "name": "Second", "overview": "Ep 2 plot", "runtime": 45, "still_path": "/s2.jpg", "crew": [], "guest_stars": []},
+                {"episode_number": 3, "name": "Third", "overview": "Ep 3 plot", "runtime": 46, "still_path": "/s3.jpg", "crew": [], "guest_stars": []},
+            ]
+        }
+        calls = []
+
+        def fake_urlopen(req, timeout=10):
+            calls.append(req.full_url)
+            class Resp:
+                def __enter__(self): return self
+                def __exit__(self, *a): pass
+                def read(self):
+                    import json as _j
+                    return _j.dumps(fake_season_payload).encode("utf-8")
+            return Resp()
+
+        with patch("urllib.request.urlopen", side_effect=fake_urlopen):
+            e1 = client.get_episode_details("100", 1, 1)
+            e2 = client.get_episode_details("100", 1, 2)
+            e3 = client.get_episode_details("100", 1, 3)
+            # All 3 episodes served from ONE single season HTTP request!
+            self.assertEqual(len(calls), 1)
+            self.assertEqual(e1["title"], "Pilot")
+            self.assertEqual(e2["plot"], "Ep 2 plot")
+            self.assertEqual(e3["runtime_sec"], "2760")
+
+        # Persisted Monthly (720h) schedule across restarts
+        save_service_state(1000.0, pending_run=False, last_run_iso="2026-11-01 12:00:00")
+        st = load_service_state()
+        self.assertEqual(st["last_schedule_run"], 1000.0)
+        self.assertFalse(is_schedule_due(st["last_schedule_run"], 720, now_ts=1000.0 + 719 * 3600))
+        self.assertTrue(is_schedule_due(st["last_schedule_run"], 720, now_ts=1000.0 + 720 * 3600))
+
+    def test_duplicate_orphan_cleanup_auto_sets_uniqueid_trailers_countries_single_scan_and_diagnostics(self):
+        from lib.duplicate_grouper import find_duplicate_movies, group_duplicate_movies
+        from lib.config import AddonSettings
+        from lib.metadata_updater import MetadataUpdater
+        from lib.diagnostics import build_diagnostics_report
+
+        # 1. Group duplicate Matrix movie (13 -> 10) and verify orphaned art & actor_link on 13 are cleaned
+        groups = find_duplicate_movies(self.adapter)
+        self.assertEqual(len(groups), 1)
+        group_duplicate_movies(self.adapter, groups, retention=3)
+        self.assertEqual(len(self.adapter.query("SELECT * FROM art WHERE media_id = 13 AND media_type = 'movie'")), 0)
+        self.assertEqual(len(self.adapter.query("SELECT * FROM actor_link WHERE media_id = 13 AND media_type = 'movie'")), 0)
+
+        # 2. Scan movies: Matrix 1 & 2 share collection_id '2344' (>=2 -> set created!), John Wick has '86311' (1 movie -> skipped!)
+        settings = AddonSettings()
+        settings.auto_create_movie_sets = True
+        settings.movie_sets_min_two = True
+        settings.update_missing_trailers = True
+        settings.update_missing_countries = True
+        settings.update_missing_artwork = False
+        settings.omdb_fallback_enabled = False
+
+        updater = MetadataUpdater(self.adapter, settings)
+        imdb_to_tmdb = {"tt0133093": "603", "tt0234215": "604", "tt2911666": "245891"}
+        tmdb_details = {
+            "603": {
+                "plot": "Plot1", "tagline": "Tag1", "runtime_sec": "8160", "mpaa": "Rated R",
+                "genres": ["Sci-Fi"], "studios": ["WB"],
+                "countries": ["United States", "Australia"],
+                "trailer": "plugin://plugin.video.youtube/play/?video_id=vKQi3bBA1y8",
+                "cast": [], "directors": [], "writers": [], "art": {},
+                "collection_id": "2344", "collection_name": "The Matrix Collection",
+            },
+            "604": {
+                "plot": "Plot2", "tagline": "Tag2", "runtime_sec": "8280", "mpaa": "Rated R",
+                "genres": ["Sci-Fi"], "studios": ["WB"],
+                "countries": ["United States"],
+                "trailer": "plugin://plugin.video.youtube/play/?video_id=kYzz0FSgpSU",
+                "cast": [], "directors": [], "writers": [], "art": {},
+                "collection_id": "2344", "collection_name": "The Matrix Collection",
+            },
+            "245891": {
+                "plot": "Plot3", "tagline": "Tag3", "runtime_sec": "6060", "mpaa": "Rated R",
+                "genres": ["Action"], "studios": ["Lionsgate"],
+                "countries": ["United States"],
+                "trailer": "plugin://plugin.video.youtube/play/?video_id=C0BMx-qxsP4",
+                "cast": [], "directors": [], "writers": [], "art": {},
+                "collection_id": "86311", "collection_name": "John Wick Collection",
+            },
+        }
+
+        with patch.object(updater.tmdb, "is_available", return_value=True), \
+             patch.object(updater.tmdb, "resolve_tmdb_id_from_imdb", side_effect=lambda i, media_type="movie": imdb_to_tmdb.get(i, "")), \
+             patch.object(updater.tmdb, "get_movie_details", side_effect=lambda tid: tmdb_details.get(tid)), \
+             patch.object(updater.tmdb, "get_collection_details", return_value={
+                 "name": "The Matrix Collection", "overview": "Machines vs Zion.", "art": {}
+             }):
+            # Test single-item scan on John Wick first
+            jw_single = updater.scan_single_item("movie", 12)
+            self.assertEqual(len(jw_single), 1)
+            self.assertIsNone(jw_single[0].assign_set)  # min_two=True blocks 1-movie set!
+
+            # Full scan applies Matrix set (2 movies), trailers, countries, and persists tmdb uniqueids
+            _, changes = updater.scan_missing_metadata(
+                include_seasons=False, include_movies=True, include_tvshows=False, include_episodes=False, include_sets=False, force_full=True
+            )
+            self.assertEqual(len(changes), 3)
+            updater.apply_metadata_changes(changes)
+
+        m10 = self.adapter.query("SELECT idSet, c19, c21 FROM movie WHERE idMovie = 10")[0]
+        m11 = self.adapter.query("SELECT idSet FROM movie WHERE idMovie = 11")[0]
+        m12 = self.adapter.query("SELECT idSet, c19, c21 FROM movie WHERE idMovie = 12")[0]
+        self.assertGreater(m10["idSet"], 0)
+        self.assertEqual(m10["idSet"], m11["idSet"])
+        self.assertEqual(m12["idSet"], 0)  # John Wick stayed unassigned due to min_two=True!
+        self.assertIn("vKQi3bBA1y8", m10["c19"])
+        self.assertEqual(m10["c21"], "United States / Australia")
+        self.assertEqual(len(self.adapter.query("SELECT * FROM country_link WHERE media_id = 10 AND media_type = 'movie'")), 2)
+
+        # Verify resolved tmdb IDs were persisted into uniqueid!
+        tmdb_uids = self.adapter.query("SELECT value FROM uniqueid WHERE media_id = 10 AND media_type = 'movie' AND type = 'tmdb'")
+        self.assertEqual(len(tmdb_uids), 1)
+        self.assertEqual(tmdb_uids[0]["value"], "603")
+
+        # Verify Library Health & Quota Dashboard report
+        diag_lines = build_diagnostics_report(self.adapter, settings)
+        diag_text = "\n".join(diag_lines)
+        self.assertIn("Library Health & Quota Dashboard", diag_text)
+        self.assertIn("Movies: 3 | Movie Sets: 1", diag_text)
+
+
+class TestV040Enhancements(unittest.TestCase):
+    def setUp(self):
+        self.temp_dir = tempfile.mkdtemp()
+        self.db_path = os.path.join(self.temp_dir, "MyVideos154.db")
+        self.tex_db_path = os.path.join(self.temp_dir, "Textures14.db")
+        self.thumbs_dir = os.path.join(self.temp_dir, "Thumbnails")
+        self.addon_data_dir = os.path.join(self.temp_dir, "addon_data")
+        self.mov_dir = os.path.join(self.temp_dir, "Movies")
+        self.tv_dir = os.path.join(self.temp_dir, "TV", "Breaking Bad")
+        os.makedirs(self.mov_dir, exist_ok=True)
+        os.makedirs(self.tv_dir, exist_ok=True)
+        os.makedirs(os.path.join(self.thumbs_dir, "a"), exist_ok=True)
+
+        conn = sqlite3.connect(self.db_path)
+        cur = conn.cursor()
+        cur.execute("CREATE TABLE path (idPath INT PRIMARY KEY, strPath TEXT, idParentPath INT);")
+        cur.execute("CREATE TABLE files (idFile INT PRIMARY KEY, idPath INT, strFilename TEXT, playCount INT, lastPlayed TEXT);")
+        cur.execute(
+            "CREATE TABLE movie (idMovie INT PRIMARY KEY, idFile INT, idSet INT, c00 TEXT, c01 TEXT, c03 TEXT, "
+            "c06 TEXT, c11 TEXT, c12 TEXT, c14 TEXT, c15 TEXT, c18 TEXT, c19 TEXT, c21 TEXT, c22 TEXT);"
+        )
+        cur.execute("CREATE TABLE tvshow (idShow INT PRIMARY KEY, c00 TEXT, c01 TEXT, c08 TEXT, c13 TEXT, c14 TEXT);")
+        cur.execute("CREATE TABLE tvshowlinkpath (idShow INT, idPath INT);")
+        cur.execute("CREATE TABLE seasons (idSeason INT PRIMARY KEY, idShow INT, season INT, name TEXT, plot TEXT);")
+        cur.execute(
+            "CREATE TABLE episode (idEpisode INT PRIMARY KEY, idFile INT, idShow INT, c00 TEXT, c01 TEXT, "
+            "c04 TEXT, c09 TEXT, c10 TEXT, c12 TEXT, c13 TEXT, c18 TEXT);"
+        )
+        cur.execute(
+            "CREATE TABLE bookmark (idBookmark INT PRIMARY KEY, idFile INT, timeInSeconds REAL, "
+            "totalTimeInSeconds REAL, thumbNailImage TEXT, player TEXT, playerState TEXT, type INT);"
+        )
+        cur.execute("CREATE TABLE uniqueid (uniqueid_id INTEGER PRIMARY KEY AUTOINCREMENT, media_id INT, media_type TEXT, value TEXT, type TEXT);")
+        cur.execute("CREATE TABLE actor (actor_id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT, art_urls TEXT);")
+        cur.execute("CREATE TABLE actor_link (actor_id INT, media_id INT, media_type TEXT, role TEXT, cast_order INT);")
+        cur.execute("CREATE TABLE art (art_id INTEGER PRIMARY KEY AUTOINCREMENT, media_id INT, media_type TEXT, type TEXT, url TEXT);")
+        cur.execute("CREATE TABLE videoversion (idFile INT PRIMARY KEY, idMedia INT, media_type TEXT, itemType INT, idType INT);")
+        cur.execute("CREATE TABLE videoversiontype (id INT PRIMARY KEY, name TEXT, owner INT, itemType INT);")
+        cur.execute("INSERT INTO videoversiontype VALUES (40400, 'Standard Edition', 1, 1);")
+        cur.execute("INSERT INTO videoversiontype VALUES (40801, 'Director''s Cut', 2, 1);")
+        cur.execute("INSERT INTO videoversiontype VALUES (40802, '4K DV/HDR', 2, 1);")
+        cur.execute("INSERT INTO path VALUES (1, ?, 0);", (self.mov_dir + os.sep,))
+        cur.execute("INSERT INTO path VALUES (2, ?, 0);", (self.tv_dir + os.sep,))
+        conn.commit()
+        conn.close()
+
+        # Build Textures14.db
+        tconn = sqlite3.connect(self.tex_db_path)
+        tcur = tconn.cursor()
+        tcur.execute("CREATE TABLE texture (id INTEGER PRIMARY KEY AUTOINCREMENT, url TEXT, cachedurl TEXT);")
+        tcur.execute("CREATE TABLE sizes (idtexture INT, size INT, width INT, height INT);")
+        tconn.commit()
+        tconn.close()
+
+        self.adapter = SQLiteAdapter(self.db_path)
+        self.adapter.connect()
+        self.patches = [
+            patch("lib.backup_manager.translate_path", return_value=os.path.join(self.temp_dir, "backups")),
+            patch("lib.metadata_updater.translate_path", return_value=self.addon_data_dir),
+            patch("lib.version_updater.translate_path", return_value=self.addon_data_dir),
+            patch("lib.audit_manager._addon_data_dir", return_value=self.addon_data_dir),
+            patch("lib.path_filter.translate_path", return_value=self.addon_data_dir),
+            patch("lib.custom_mappings.translate_path", return_value=self.addon_data_dir),
+            patch("lib.texture_cache.find_latest_textures_db", return_value=self.tex_db_path),
+            patch("lib.texture_cache.translate_path", return_value=self.thumbs_dir),
+        ]
+        for p in self.patches:
+            p.start()
+
+    def tearDown(self):
+        for p in reversed(self.patches):
+            p.stop()
+        self.adapter.close()
+        shutil.rmtree(self.temp_dir)
+
+    def test_default_version_swap_c22_bookmark_and_bulk_auto_rules(self):
+        from lib.default_version_manager import swap_default_version, apply_auto_default_versions
+
+        mov_p = self.mov_dir + os.sep
+        self.adapter.execute("INSERT INTO files VALUES (1, 1, 'Blade.Runner.1982.Theatrical.1080p.mkv', 2, '2026-11-01');")
+        self.adapter.execute("INSERT INTO files VALUES (2, 1, 'Blade.Runner.1982.Directors.Cut.1080p.mkv', 0, NULL);")
+        self.adapter.execute("INSERT INTO files VALUES (3, 1, 'Blade.Runner.1982.Theatrical.2160p.DV.HDR.mkv', 0, NULL);")
+        self.adapter.execute(
+            "INSERT INTO movie VALUES (1, 1, 0, 'Blade Runner', 'Plot', 'Tag', 'Wri', '7000', 'Rated R', 'Sci-Fi', 'Dir', 'WB', '', 'US', ?);",
+            (mov_p + "Blade.Runner.1982.Theatrical.1080p.mkv",)
+        )
+        self.adapter.execute("INSERT INTO videoversion VALUES (1, 1, 'movie', 1, 40400);")
+        self.adapter.execute("INSERT INTO videoversion VALUES (2, 1, 'movie', 1, 40801);")
+        self.adapter.execute("INSERT INTO videoversion VALUES (3, 1, 'movie', 1, 40802);")
+        self.adapter.execute("INSERT INTO bookmark VALUES (1, 1, 1845.0, 7020.0, '', 'VideoPlayer', '', 1);")
+        self.adapter.commit()
+
+        # 1. Swap default 1 -> 2 and verify c22 playable path + playCount + active resume bookmark sync
+        swap_default_version(self.adapter, id_media=1, media_type="movie", target_file_id=2, sync_watched=True, retention=3)
+        mrow = self.adapter.query("SELECT idFile, c22 FROM movie WHERE idMovie = 1")[0]
+        self.assertEqual(mrow["idFile"], 2)
+        self.assertEqual(mrow["c22"], mov_p + "Blade.Runner.1982.Directors.Cut.1080p.mkv")
+        f2 = self.adapter.query("SELECT playCount FROM files WHERE idFile = 2")[0]
+        self.assertEqual(f2["playCount"], 2)
+        bm2 = self.adapter.query("SELECT timeInSeconds FROM bookmark WHERE idFile = 2 AND type = 1")
+        self.assertEqual(len(bm2), 1)
+        self.assertEqual(bm2[0]["timeInSeconds"], 1845.0)
+
+        # 2. Bulk auto-default rule '4k_hdr' picks idFile 3 (2160p DV/HDR)
+        swapped, _ = apply_auto_default_versions(self.adapter, "4k_hdr", retention=3)
+        self.assertEqual(swapped, 1)
+        mrow2 = self.adapter.query("SELECT idFile, c22 FROM movie WHERE idMovie = 1")[0]
+        self.assertEqual(mrow2["idFile"], 3)
+        self.assertEqual(mrow2["c22"], mov_p + "Blade.Runner.1982.Theatrical.2160p.DV.HDR.mkv")
+
+        # 3. Bulk auto-default rule 'directors_extended' picks idFile 2 (Director's Cut)
+        swapped_dc, _ = apply_auto_default_versions(self.adapter, "directors_extended", retention=3)
+        self.assertEqual(swapped_dc, 1)
+        self.assertEqual(self.adapter.query("SELECT idFile FROM movie WHERE idMovie = 1")[0]["idFile"], 2)
+
+    def test_smart_retry_backoff_in_metadata_scan_state(self):
+        from lib.config import AddonSettings
+        from lib.metadata_updater import MetadataUpdater
+
+        self.adapter.execute("INSERT INTO tvshow VALUES (1, 'Severance', 'Show plot', 'Drama', 'TV-MA', 'Apple');")
+        self.adapter.execute("INSERT INTO uniqueid (media_id, media_type, value, type) VALUES (1, 'tvshow', '95396', 'tmdb');")
+        self.adapter.execute("INSERT INTO files VALUES (10, 2, 'Severance.S02E05.mkv', 0, NULL);")
+        self.adapter.execute("INSERT INTO episode VALUES (50, 10, 1, 'Episode 5', '', '', '0', '', '2', '5', '');")
+        self.adapter.commit()
+
+        settings = AddonSettings()
+        settings.season_scan_nfo = False
+        settings.update_missing_artwork = False
+        updater = MetadataUpdater(self.adapter, settings)
+
+        # Attempt 1 at t=100,000: TMDB still only has placeholder 'Episode 5' and empty plot -> unresolved!
+        empty_ep = {"title": "", "plot": "", "runtime_sec": "", "cast": [], "directors": [], "writers": [], "art": {}}
+        with patch.object(updater.tmdb, "is_available", return_value=True), \
+             patch.object(updater.tmdb, "get_episode_details", return_value=empty_ep):
+            scanned1, ch1 = updater.scan_missing_metadata(
+                include_seasons=False, include_movies=False, include_tvshows=False, include_episodes=True, include_sets=False,
+                now_ts=100000
+            )
+            self.assertEqual(scanned1, 1)
+            self.assertEqual(len(ch1), 0)
+
+        # Attempt 2 at t=103,600 (+1h, inside 24h backoff): skipped!
+        with patch.object(updater.tmdb, "is_available", return_value=True), \
+             patch.object(updater.tmdb, "get_episode_details", return_value=empty_ep):
+            scanned2, _ = updater.scan_missing_metadata(
+                include_seasons=False, include_movies=False, include_tvshows=False, include_episodes=True, include_sets=False,
+                now_ts=103600
+            )
+            self.assertEqual(scanned2, 0)
+
+        # Attempt 3 at t=186,405 (>24h later): retried and now resolved!
+        ready_ep = {"title": "Trojan's Horse", "plot": "Real plot arrived!", "runtime_sec": "2880", "cast": [], "directors": [], "writers": [], "art": {}}
+        with patch.object(updater.tmdb, "is_available", return_value=True), \
+             patch.object(updater.tmdb, "get_episode_details", return_value=ready_ep):
+            scanned3, ch3 = updater.scan_missing_metadata(
+                include_seasons=False, include_movies=False, include_tvshows=False, include_episodes=True, include_sets=False,
+                now_ts=186405
+            )
+            self.assertEqual(scanned3, 1)
+            self.assertEqual(len(ch3), 1)
+            updater.apply_metadata_changes(ch3)
+
+        ep_row = self.adapter.query("SELECT c00, c01, c09 FROM episode WHERE idEpisode = 50")[0]
+        self.assertEqual(ep_row["c00"], "Trojan's Horse")
+        self.assertEqual(ep_row["c01"], "Real plot arrived!")
+
+    def test_fast_mysql_diff_backup_and_restore(self):
+        from lib.db_adapter import MySQLAdapter
+
+        class FakeMySQLAdapter(MySQLAdapter):
+            def __init__(self, sqlite_delegate):
+                super().__init__("127.0.0.1", 3306, "kodi", "kodi", "kodi22_videos154")
+                self.resolved_db_name = "kodi22_videos154"
+                self._s = sqlite_delegate
+
+            def query(self, sql, params=None):
+                return self._s.query(sql.replace("`", ""), params)
+
+            def execute(self, sql, params=None):
+                return self._s.execute(sql.replace("`", ""), params)
+
+            def commit(self):
+                return self._s.commit()
+
+            def rollback(self):
+                return self._s.rollback()
+
+            def get_tables(self):
+                return self._s.get_tables()
+
+        self.adapter.execute("INSERT INTO movie VALUES (20, 1, 0, 'Heat', 'Original Plot', '', '', '10200', 'Rated R', 'Crime', '', 'WB', '', 'US', '');")
+        self.adapter.commit()
+
+        fake_mysql = FakeMySQLAdapter(self.adapter)
+        mgr = BackupManager(fake_mysql, retention=3)
+        bak = mgr.create_backup(
+            extra_tables=["movie", "art"],
+            row_scopes=[
+                {"table": "movie", "col": "idMovie", "ids": [20]},
+                {"table": "art", "col": "media_id", "media_type": "movie", "ids": [20]},
+            ]
+        )
+        self.assertTrue(bak.identifier.startswith("diff:"))
+
+        # Mutate movie 20 and insert new art row for movie 20
+        self.adapter.execute("UPDATE movie SET c01 = 'Changed Plot' WHERE idMovie = 20")
+        self.adapter.execute("INSERT INTO art (media_id, media_type, type, url) VALUES (20, 'movie', 'poster', 'https://img/new.jpg')")
+        self.adapter.commit()
+
+        # Restore diff snapshot -> reverts movie 20 plot and deletes newly added art row!
+        listed = mgr.list_backups()
+        self.assertTrue(any(b.identifier == bak.identifier for b in listed))
+        mgr.restore_backup(bak)
+        self.assertEqual(self.adapter.query("SELECT c01 FROM movie WHERE idMovie = 20")[0]["c01"], "Original Plot")
+        self.assertEqual(len(self.adapter.query("SELECT * FROM art WHERE media_id = 20 AND media_type = 'movie'")), 0)
+
+    def test_shared_nfo_cache_and_textures_db_invalidation(self):
+        from lib.config import AddonSettings
+        from lib.version_updater import VersionUpdater
+        from lib.metadata_updater import MetadataUpdater
+        from lib.nfo_parser import clear_nfo_cache
+        import lib.nfo_parser as nfo_mod
+
+        clear_nfo_cache()
+        nfo_path = os.path.join(self.tv_dir, "Breaking.Bad.S01E01.Directors.Cut.nfo")
+        with open(nfo_path, "w", encoding="utf-8") as f:
+            f.write(
+                "<episodedetails><title>Pilot</title><edition>Director's Cut</edition>"
+                "<plot>Walter White begins.</plot><thumb>https://image.tmdb.org/t/p/original/clean.jpg</thumb></episodedetails>"
+            )
+
+        self.adapter.execute("INSERT INTO tvshow VALUES (2, 'Breaking Bad', 'Plot', 'Drama', 'TV-MA', 'AMC');")
+        self.adapter.execute("INSERT INTO files VALUES (21, 2, 'Breaking.Bad.S01E01.Directors.Cut.mkv', 0, NULL);")
+        self.adapter.execute("INSERT INTO episode VALUES (61, 21, 2, 'Pilot', '', 'Gilligan', '3480', 'Gilligan', '1', '1', '');")
+        auto_thumb = "image://video@smb%3a%2f%2fnas%2fBreaking.Bad.S01E01.mkv/"
+        self.adapter.execute("INSERT INTO art (media_id, media_type, type, url) VALUES (61, 'episode', 'thumb', ?);", (auto_thumb,))
+        self.adapter.commit()
+
+        # Seed Textures14.db + cached thumb file on disk
+        thumb_file = os.path.join(self.thumbs_dir, "a", "a1b2c3.jpg")
+        with open(thumb_file, "wb") as tf:
+            tf.write(b"OLD_THUMB")
+        tconn = sqlite3.connect(self.tex_db_path)
+        tconn.execute("INSERT INTO texture (id, url, cachedurl) VALUES (5, ?, 'a/a1b2c3.jpg');", (auto_thumb,))
+        tconn.execute("INSERT INTO sizes VALUES (5, 1, 320, 180);")
+        tconn.commit()
+        tconn.close()
+
+        settings = AddonSettings()
+        settings.replace_autogenerated_episode_thumbs = True
+        settings.season_scan_tmdb = False
+
+        real_read = nfo_mod.read_text_file
+        read_calls = []
+
+        def counting_read(p):
+            read_calls.append(p)
+            return real_read(p)
+
+        with patch.object(nfo_mod, "read_text_file", side_effect=counting_read):
+            v_upd = VersionUpdater(self.adapter, settings)
+            vres = v_upd.scan_for_changes(force_full=True, preserve_nfo_cache=False)
+            self.assertEqual(len(vres.changes), 1)
+            self.assertEqual(vres.changes[0].target_type, "Director's Cut")
+
+            m_upd = MetadataUpdater(self.adapter, settings)
+            _, mchanges = m_upd.scan_missing_metadata(
+                include_seasons=False, include_movies=False, include_tvshows=False, include_episodes=True, include_sets=False,
+                force_full=True, preserve_nfo_cache=True
+            )
+            self.assertEqual(len(mchanges), 1)
+            # NFO file on disk was read ONLY ONCE across both VersionUpdater and MetadataUpdater!
+            self.assertEqual(len(read_calls), 1)
+            m_upd.apply_metadata_changes(mchanges)
+
+        # Verify Textures14.db entry and cached thumbnail file were purged!
+        tconn2 = sqlite3.connect(self.tex_db_path)
+        rem_tex = tconn2.execute("SELECT * FROM texture WHERE id = 5").fetchall()
+        tconn2.close()
+        self.assertEqual(len(rem_tex), 0)
+        self.assertFalse(os.path.exists(thumb_file))
+
+    def test_duplicate_episodes_orphan_videoversions_broken_art_and_custom_mappings(self):
+        from lib.duplicate_grouper import (
+            find_duplicate_episodes, group_duplicate_episodes,
+            find_orphaned_videoversions, clean_orphaned_videoversions
+        )
+        from lib.artwork_health import scan_broken_artwork, repair_broken_artwork
+        from lib.custom_mappings import save_custom_mappings, get_raw_custom_mappings
+        from lib.config import AddonSettings, resolve_target_database_configs
+
+        # 1. Duplicate TV episodes + orphan videoversion row
+        self.adapter.execute("INSERT INTO tvshow VALUES (3, 'Andor', 'Plot', 'Sci-Fi', 'TV-14', 'Disney+');")
+        self.adapter.execute("INSERT INTO files VALUES (31, 2, 'Andor.S01E01.1080p.mkv', 1, '2026-10-01');")
+        self.adapter.execute("INSERT INTO files VALUES (32, 2, 'Andor.S01E01.2160p.DV.HDR.mkv', 0, NULL);")
+        self.adapter.execute("INSERT INTO episode VALUES (71, 31, 3, 'Kassa', 'Plot', '', '2400', '', '1', '1', '');")
+        self.adapter.execute("INSERT INTO episode VALUES (72, 32, 3, 'Kassa', 'Dup', '', '2400', '', '1', '1', '');")
+        self.adapter.execute("INSERT INTO art (media_id, media_type, type, url) VALUES (72, 'episode', 'thumb', 'https://dead.example/dup_ep.jpg');")
+        # Dangling videoversion pointing to deleted movie 999
+        self.adapter.execute("INSERT INTO videoversion VALUES (999, 999, 'movie', 1, 40400);")
+        self.adapter.commit()
+
+        ep_groups = find_duplicate_episodes(self.adapter)
+        self.assertEqual(len(ep_groups), 1)
+        merged_ep, merged_f, _ = group_duplicate_episodes(self.adapter, ep_groups, retention=3)
+        self.assertEqual((merged_ep, merged_f), (1, 1))
+        self.assertEqual(len(self.adapter.query("SELECT * FROM episode WHERE idShow = 3")), 1)
+        self.assertEqual(len(self.adapter.query("SELECT * FROM art WHERE media_id = 72 AND media_type = 'episode'")), 0)
+        self.assertEqual(len(self.adapter.query("SELECT * FROM videoversion WHERE idMedia = 71 AND media_type = 'episode'")), 2)
+
+        orphans = find_orphaned_videoversions(self.adapter)
+        self.assertEqual(len(orphans), 1)
+        cleaned, _ = clean_orphaned_videoversions(self.adapter, orphans, retention=3)
+        self.assertEqual(cleaned, 1)
+        self.assertEqual(len(find_orphaned_videoversions(self.adapter)), 0)
+
+        # 2. Broken 404 artwork scan & repair
+        self.adapter.execute("INSERT INTO movie VALUES (30, 31, 0, 'Alien', 'Plot', '', '', '7000', 'Rated R', 'Sci-Fi', '', 'Fox', '', 'US', '');")
+        self.adapter.execute("INSERT INTO uniqueid (media_id, media_type, value, type) VALUES (30, 'movie', '348', 'tmdb');")
+        dead_poster = "https://image.tmdb.org/t/p/original/dead404.jpg"
+        live_poster = "https://image.tmdb.org/t/p/original/live200.jpg"
+        self.adapter.execute("INSERT INTO art (media_id, media_type, type, url) VALUES (30, 'movie', 'poster', ?);", (dead_poster,))
+        self.adapter.commit()
+
+        def fake_checker(u):
+            return (False, 404) if "dead404" in u else (True, 200)
+
+        settings = AddonSettings()
+        with patch("lib.artwork_health.TMDbFallbackClient.is_available", return_value=True), \
+             patch("lib.artwork_health.TMDbFallbackClient.get_movie_details", return_value={"art": {"poster": live_poster}}):
+            broken, checked = scan_broken_artwork(self.adapter, settings=settings, url_checker=fake_checker)
+            self.assertEqual(checked, 1)
+            self.assertEqual(len(broken), 1)
+            self.assertEqual(broken[0]["new_url"], live_poster)
+            rep, rem, _ = repair_broken_artwork(self.adapter, broken, retention=3)
+            self.assertEqual((rep, rem), (1, 0))
+            self.assertEqual(
+                self.adapter.query("SELECT url FROM art WHERE media_id = 30 AND media_type = 'movie' AND type = 'poster'")[0]["url"],
+                live_poster
+            )
+
+        # 3. Custom mappings writer & multi-schema config resolver
+        self.assertTrue(save_custom_mappings({"Hybrid": "IMAX Edition"}, ["Proper"]))
+        raw_cm = get_raw_custom_mappings()
+        self.assertEqual(raw_cm["rename"]["Hybrid"], "IMAX Edition")
+        self.assertEqual(raw_cm["ignore"], ["Proper"])
+
+        settings.db_auto_detect = False
+        settings.db_type = "mysql"
+        settings.db_host = "192.168.0.26"
+        settings.db_name = "kodi22_videos"
+        settings.sync_all_mysql_schemas = True
+        with patch("lib.db_adapter.list_mysql_video_databases", return_value=["kodi22_videos154", "kodi22_videos150"]):
+            cfgs = resolve_target_database_configs(settings)
+            self.assertEqual([c.name for c in cfgs], ["kodi22_videos154", "kodi22_videos150"])
+
+
 if __name__ == "__main__":
     unittest.main()

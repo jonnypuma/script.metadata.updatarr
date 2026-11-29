@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <addon id="script.metadata.updatarr"
        name="Metadata Updatarr"
-       version="0.1.4"
+       version="0.4.0"
        provider-name="Skippy-McSkipface">
   <requires>
     <import addon="xbmc.python" version="3.0.0"/>
@@ -14,7 +14,7 @@
     <menu id="kodi.core.manage">
       <item library="context.py">
         <label>32050</label>
-        <visible>String.IsEqual(ListItem.DBType,movie) | String.IsEqual(ListItem.DBType,episode)</visible>
+        <visible>String.IsEqual(ListItem.DBType,movie) | String.IsEqual(ListItem.DBType,tvshow) | String.IsEqual(ListItem.DBType,season) | String.IsEqual(ListItem.DBType,episode) | String.IsEqual(ListItem.DBType,set)</visible>
       </item>
     </menu>
   </extension>
@@ -23,8 +23,8 @@
     <license>MIT</license>
     <source>https://github.com/jonnypuma/script.metadata.updatarr</source>
     <website>https://github.com/jonnypuma/script.metadata.updatarr</website>
-    <summary lang="en_GB">Unified Kodi metadata &amp; Video Versions updater from local .nfo files, filenames, and TMDbHelper fallback.</summary>
-    <description lang="en_GB">Metadata Updatarr combines Video Versions management (NFO/filename edition detection, quality badges, duplicate movie grouping, default version swapping, label normalization) with missing metadata recovery (season plots &amp; names, movie plots &amp; taglines) using local .nfo files with TMDbHelper/TMDB fallback. Supports SQLite and MariaDB/MySQL with automatic 3+ backup retention.</description>
+    <summary lang="en_GB">Unified Kodi metadata, artwork, localized age ratings &amp; Video Versions updater.</summary>
+    <description lang="en_GB">Metadata Updatarr combines Video Versions management (NFO/filename edition detection, quality badges, duplicate movie &amp; TV episode grouping, orphaned version cleanup, bulk auto-selected default versions, custom mapping editor, label normalization) with comprehensive library enrichment (season/movie/set/TV/episode plots &amp; titles, smart retry backoff, country-specific age ratings, primary + fallback languages, directors/writers/cast/trailers/countries, missing &amp; broken 404 artwork repair with Textures.db invalidation, streamdetails, path exclusions, and per-item field locking &amp; audit revert). Supports SQLite and single/multi-schema MariaDB/MySQL with fast differential &amp; full 3+ backup retention.</description>
     <assets>
       <icon>icon.png</icon>
       <fanart>fanart.jpg</fanart>

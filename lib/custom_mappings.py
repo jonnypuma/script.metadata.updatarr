@@ -20,6 +20,58 @@ def clear_custom_mappings_cache():
     _CACHED_RULES = None
 
 
+def get_raw_custom_mappings():
+    """Return editable `{"rename": {raw_key: display_val}, "ignore": [raw_str]}` preserving original casing."""
+    path = get_custom_mappings_path()
+    result = {"rename": {}, "ignore": []}
+    if not os.path.exists(path):
+        return result
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        if isinstance(data, dict):
+            for k, v in (data.get("rename") or {}).items():
+                if k and v and isinstance(k, str) and isinstance(v, str):
+                    result["rename"][k.strip()] = v.strip()
+            for it in (data.get("ignore") or []):
+                if it and isinstance(it, str) and it.strip() not in result["ignore"]:
+                    result["ignore"].append(it.strip())
+    except Exception as e:
+        log("Could not read raw custom_mappings.json: {}".format(e), "debug")
+    return result
+
+
+def save_custom_mappings(rename_dict, ignore_list):
+    """Save user-edited rename pairs and ignore tokens to `custom_mappings.json` and clear cache."""
+    path = get_custom_mappings_path()
+    try:
+        make_dirs(os.path.dirname(path))
+        clean_rename = {
+            str(k).strip(): str(v).strip()
+            for k, v in (rename_dict or {}).items()
+            if str(k).strip() and str(v).strip()
+        }
+        seen_ig = set()
+        clean_ignore = []
+        for it in (ignore_list or []):
+            s = str(it).strip()
+            if s and s.lower() not in seen_ig:
+                seen_ig.add(s.lower())
+                clean_ignore.append(s)
+        payload = {
+            "_comment": "Add custom 'rename' pairs (raw_label -> Display Name) or 'ignore' labels.",
+            "rename": clean_rename,
+            "ignore": clean_ignore,
+        }
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(payload, f, indent=2)
+        clear_custom_mappings_cache()
+        return True
+    except Exception as e:
+        log("Failed to save custom_mappings.json: {}".format(e), "warning")
+        return False
+
+
 def load_custom_mappings(force_reload=False):
     """
     Load custom rename/ignore rules.
@@ -33,7 +85,6 @@ def load_custom_mappings(force_reload=False):
     path = get_custom_mappings_path()
 
     if not os.path.exists(path):
-        # Create a clean empty template so users can discover and edit it easily
         try:
             make_dirs(os.path.dirname(path))
             template = {

@@ -173,7 +173,7 @@ msgid "Weekly"
 msgstr ""
 
 msgctxt "#32050"
-msgid "Update Video Version (Updatarr)"
+msgid "Metadata Updatarr: Manage Item"
 msgstr ""
 
 msgctxt "#32060"
@@ -286,4 +286,84 @@ msgstr ""
 
 msgctxt "#32094"
 msgid "Monthly (30 days)"
+msgstr ""
+
+msgctxt "#32095"
+msgid "TMDB fallback language (blank = none)"
+msgstr ""
+
+msgctxt "#32096"
+msgid "Certification country ISO code (e.g. US, DK, DE, UK, NL, SE, AU)"
+msgstr ""
+
+msgctxt "#32097"
+msgid "Replace foreign age ratings with local country system"
+msgstr ""
+
+msgctxt "#32098"
+msgid "Fill missing movie set (collection) plots & names"
+msgstr ""
+
+msgctxt "#32099"
+msgid "Replace placeholder episode titles (TBA, Episode 1, etc.)"
+msgstr ""
+
+msgctxt "#32100"
+msgid "Fill missing directors & writers"
+msgstr ""
+
+msgctxt "#32101"
+msgid "Fill missing artwork (posters, fanart, clearlogos, episode stills)"
+msgstr ""
+
+msgctxt "#32102"
+msgid "Replace auto-generated episode video thumbs with clean stills"
+msgstr ""
+
+msgctxt "#32103"
+msgid "Optional Fanart.tv personal API key (blank = use TMDbHelper)"
+msgstr ""
+
+msgctxt "#32104"
+msgid "Excluded library paths / folders (semicolon-separated)"
+msgstr ""
+
+msgctxt "#32105"
+msgid "Auto-link unassigned movies into Movie Sets (collections)"
+msgstr ""
+
+msgctxt "#32106"
+msgid "Only create new Movie Sets when owning 2+ movies in franchise"
+msgstr ""
+
+msgctxt "#32107"
+msgid "Fill missing movie YouTube trailers"
+msgstr ""
+
+msgctxt "#32108"
+msgid "Fill missing movie production countries"
+msgstr ""
+
+msgctxt "#32109"
+msgid "Auto-select preferred default version during scheduled runs"
+msgstr ""
+
+msgctxt "#32110"
+msgid "Disabled (Manual only)"
+msgstr ""
+
+msgctxt "#32111"
+msgid "Prefer Highest Quality (4K DV/HDR > 4K > 1080p)"
+msgstr ""
+
+msgctxt "#32112"
+msgid "Prefer Director's / Extended Cut"
+msgstr ""
+
+msgctxt "#32113"
+msgid "Prefer Theatrical / Standard Cut"
+msgstr ""
+
+msgctxt "#32114"
+msgid "Sync updates across all Kodi schemas on MariaDB server"
 msgstr ""

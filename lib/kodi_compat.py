@@ -82,6 +82,8 @@ def translate_path(path):
             return os.path.join(kodi_home, "userdata", rel[len("profile/"):])
         if rel.startswith("database/"):
             return os.path.join(kodi_home, "userdata", "Database", rel[len("database/"):])
+        if rel.startswith("thumbnails/"):
+            return os.path.join(kodi_home, "userdata", "Thumbnails", rel[len("thumbnails/"):])
         if rel.startswith("home/"):
             return os.path.join(kodi_home, rel[len("home/"):])
         return os.path.join(kodi_home, rel)
@@ -207,6 +209,18 @@ def show_text_dialog(title, text):
         dialog.textviewer(title, text)
     else:
         print("\n=== {} ===\n{}\n==================\n".format(title, text))
+
+
+def show_input_dialog(title, default_text=""):
+    if HAS_KODI:
+        dialog = xbmcgui.Dialog()
+        return dialog.input(title, defaultt=default_text or "")
+    print("\n=== {} === [default: '{}']: ".format(title, default_text), end="")
+    try:
+        ans = input().strip()
+        return ans if ans else default_text
+    except EOFError:
+        return default_text
 
 
 class ProgressDialog:

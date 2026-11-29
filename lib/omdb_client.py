@@ -6,12 +6,13 @@ Reads user-configured omdb_api_key or falls back to TMDbHelper's omdb_apikey set
 import datetime
 import json
 import os
+import re
 import threading
 import urllib.request
 import urllib.parse
 import urllib.error
 from lib.kodi_compat import translate_path, make_dirs, is_kodi, log
-from lib.tmdbhelper_client import RateLimiter
+from lib.tmdbhelper_client import RateLimiter, map_foreign_cert_to_country, normalize_country_code, format_certification_for_country
 
 
 # OMDb free tier: 1,000 req/day -> 1,000 * 0.95 = 950 req/day (-5% safety margin)
@@ -19,11 +20,23 @@ OMDB_SAFE_DAILY_LIMIT = 950
 OMDB_SAFE_RPS = 10
 
 
+def _clean_credit_names(raw_str):
+    names = []
+    seen = set()
+    for part in (raw_str or "").split(","):
+        cleaned = re.sub(r"\s*\([^)]*\)", "", part).strip()
+        if cleaned and cleaned.lower() not in ("n/a", "") and cleaned.lower() not in seen:
+            seen.add(cleaned.lower())
+            names.append({"name": cleaned, "thumb": ""})
+    return names
+
+
 class OMDbFallbackClient:
-    def __init__(self, api_key="", daily_limit=OMDB_SAFE_DAILY_LIMIT):
+    def __init__(self, api_key="", daily_limit=OMDB_SAFE_DAILY_LIMIT, cert_country="US"):
         self._explicit_key = (api_key or "").strip()
         self._resolved_key = None
         self.daily_limit = max(1, int(daily_limit))
+        self.cert_country = (cert_country or "US").strip().upper()
         self._lock = threading.Lock()
         self._cache = {}
         self._rate_limiter = RateLimiter(max_requests=OMDB_SAFE_RPS, window_seconds=1.0)
@@ -143,25 +156,37 @@ class OMDbFallbackClient:
             if digits:
                 runtime_sec = str(int(digits) * 60)
 
-        rated = _val("Rated")
-        if rated and not rated.lower().startswith(("rated", "us:")):
-            if data.get("Type") == "series":
-                rated = "US:" + rated
+        mtype = "tvshow" if data.get("Type") == "series" else "movie"
+        rated_raw = _val("Rated")
+        rated = ""
+        if rated_raw:
+            target_iso = normalize_country_code(self.cert_country)
+            if target_iso == "US":
+                rated = format_certification_for_country(rated_raw, "US", media_type=mtype)
             else:
-                rated = "Rated " + rated
+                rated = map_foreign_cert_to_country(
+                    rated_raw, target_iso, media_type=mtype, display_country=self.cert_country
+                )
 
         genres = [g.strip() for g in _val("Genre").split(",") if g.strip()]
+        countries = [c.strip() for c in _val("Country").split(",") if c.strip()]
         cast = [
             {"name": a.strip(), "role": "", "order": idx, "thumb": ""}
             for idx, a in enumerate(_val("Actors").split(","))
             if a.strip()
         ]
+        poster = _val("Poster")
+        art = {"poster": poster} if poster.startswith("http") else {}
         return {
             "plot": _val("Plot"),
             "mpaa": rated,
             "runtime_sec": runtime_sec,
             "genres": genres,
+            "countries": countries,
             "cast": cast,
+            "directors": _clean_credit_names(_val("Director")),
+            "writers": _clean_credit_names(_val("Writer")),
+            "art": art,
         }
 
     def get_by_imdb(self, imdb_id):

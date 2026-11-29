@@ -1,31 +1,59 @@
 # -*- coding: utf-8 -*-
 """
-Detects duplicate movie entries (sharing the same TMDB or IMDB uniqueid)
-and groups them into a single Kodi Video Version movie entry.
+Detects duplicate movie and TV episode entries and groups them into Kodi Video Versions,
+cleaning up orphaned relational links safely after snapshotting touched tables.
+Also detects and cleans dangling `videoversion` rows whose `idFile` or `idMedia` no longer exists.
 """
 import os
 from lib.kodi_compat import log
 from lib.backup_manager import BackupManager
 from lib.nfo_parser import find_edition_from_nfo, find_folder_edition_from_nfo
 from lib.filename_parser import parse_edition_from_filename, parse_quality_from_filename
+from lib.path_filter import get_exclusion_tokens, is_path_excluded
+from lib.audit_manager import FieldLockManager
+
+
+ORPHAN_MOVIE_TABLES = (
+    "uniqueid",
+    "art",
+    "actor_link",
+    "director_link",
+    "writer_link",
+    "genre_link",
+    "studio_link",
+    "country_link",
+    "tag_link",
+    "rating",
+)
+
+ORPHAN_EPISODE_TABLES = (
+    "uniqueid",
+    "art",
+    "actor_link",
+    "director_link",
+    "writer_link",
+    "rating",
+)
 
 
 class DuplicateGroup:
-    def __init__(self, key_label, title, primary, secondaries):
-        self.key_label = key_label      # e.g. "tmdb:550"
+    def __init__(self, key_label, title, primary, secondaries, media_type="movie"):
+        self.key_label = key_label      # e.g. "tmdb:550" or "show:1:S01E02"
         self.title = title
-        self.primary = primary          # dict with idMovie, idFile, strFilename, strPath, ...
+        self.primary = primary          # dict with idMovie/idEpisode, idFile, strFilename, strPath, ...
         self.secondaries = secondaries  # list of dicts
+        self.media_type = media_type
 
     def __repr__(self):
-        return "<DuplicateGroup {} '{}' ({} files)>".format(
-            self.key_label, self.title, 1 + len(self.secondaries)
+        return "<DuplicateGroup [{}] {} '{}' ({} files)>".format(
+            self.media_type, self.key_label, self.title, 1 + len(self.secondaries)
         )
 
 
-def find_duplicate_movies(adapter):
+def find_duplicate_movies(adapter, settings=None):
     """
-    Find movies in the database that share the same TMDB (preferred) or IMDB ID.
+    Find movies in the database that share the same TMDB (preferred) or IMDB ID,
+    excluding paths configured in `excluded_paths` and locked movie items.
     Returns a list of DuplicateGroup objects.
     """
     sql = """
@@ -48,11 +76,17 @@ def find_duplicate_movies(adapter):
     ORDER BY m.idMovie ASC
     """
     rows = adapter.query(sql)
+    excl_tokens = get_exclusion_tokens(settings)
+    db_key = adapter.get_display_name() if hasattr(adapter, "get_display_name") else "default"
+    lock_mgr = FieldLockManager(db_key)
 
-    # Group by tmdb first, then imdb for movies without tmdb
     by_movie = {}
     for r in rows:
         mid = r["idMovie"]
+        if excl_tokens and is_path_excluded(r.get("strPath"), precomputed_tokens=excl_tokens):
+            continue
+        if lock_mgr.is_locked("movie", mid, "version"):
+            continue
         if mid not in by_movie:
             by_movie[mid] = dict(r)
             by_movie[mid]["uids"] = {}
@@ -73,14 +107,12 @@ def find_duplicate_movies(adapter):
     for key, entries in buckets.items():
         if len(entries) < 2:
             continue
-        # Ensure distinct idMovie entries
         unique_movies = {}
         for e in entries:
             unique_movies[e["idMovie"]] = e
         if len(unique_movies) < 2:
             continue
 
-        # Sort: watched items first, then lowest idMovie
         ordered = sorted(
             unique_movies.values(),
             key=lambda x: (0 if (x.get("playCount") or 0) > 0 else 1, x["idMovie"])
@@ -91,7 +123,89 @@ def find_duplicate_movies(adapter):
             key_label=key,
             title=primary["title"] or "Unknown Movie",
             primary=primary,
-            secondaries=secondaries
+            secondaries=secondaries,
+            media_type="movie"
+        ))
+
+    groups.sort(key=lambda g: g.title.lower())
+    return groups
+
+
+def find_duplicate_episodes(adapter, settings=None):
+    """
+    Find separate `episode` rows sharing the same `(idShow, season, episode)` number
+    (where season >= 0 and episode >= 1), excluding `excluded_paths` and locked episodes.
+    Returns a list of DuplicateGroup objects (`media_type='episode'`).
+    """
+    sql = """
+    SELECT
+        e.idEpisode,
+        e.idShow,
+        e.idFile,
+        e.c00 AS ep_title,
+        e.c12 AS season_num,
+        e.c13 AS episode_num,
+        t.c00 AS show_title,
+        f.strFilename,
+        p.strPath,
+        f.playCount,
+        v.idType AS existing_type_id
+    FROM episode e
+    JOIN tvshow t ON e.idShow = t.idShow
+    JOIN files f ON e.idFile = f.idFile
+    JOIN path p ON f.idPath = p.idPath
+    LEFT JOIN videoversion v ON e.idFile = v.idFile
+    WHERE e.idShow IS NOT NULL
+    ORDER BY e.idEpisode ASC
+    """
+    rows = adapter.query(sql)
+    excl_tokens = get_exclusion_tokens(settings)
+    db_key = adapter.get_display_name() if hasattr(adapter, "get_display_name") else "default"
+    lock_mgr = FieldLockManager(db_key)
+
+    buckets = {}
+    for r in rows:
+        eid = r["idEpisode"]
+        if excl_tokens and is_path_excluded(r.get("strPath"), precomputed_tokens=excl_tokens):
+            continue
+        if lock_mgr.is_locked("episode", eid, "version"):
+            continue
+        try:
+            s_int = int(r.get("season_num"))
+            e_int = int(r.get("episode_num"))
+        except (TypeError, ValueError):
+            continue
+        if s_int < 0 or e_int < 1:
+            continue
+
+        key = "show:{}:S{:02d}E{:02d}".format(r["idShow"], s_int, e_int)
+        entry = dict(r)
+        entry["_season_int"] = s_int
+        entry["_episode_int"] = e_int
+        buckets.setdefault(key, {})[eid] = entry
+
+    groups = []
+    for key, ep_map in buckets.items():
+        if len(ep_map) < 2:
+            continue
+        ordered = sorted(
+            ep_map.values(),
+            key=lambda x: (0 if (x.get("playCount") or 0) > 0 else 1, x["idEpisode"])
+        )
+        primary = ordered[0]
+        secondaries = ordered[1:]
+        full_title = u"{} - S{:02d}E{:02d} - {}".format(
+            primary.get("show_title") or "Unknown Show",
+            primary["_season_int"],
+            primary["_episode_int"],
+            primary.get("ep_title") or "Episode"
+        )
+        groups.append(DuplicateGroup(
+            key_label=key,
+            title=full_title,
+            primary=primary,
+            secondaries=secondaries,
+            media_type="episode"
         ))
 
     groups.sort(key=lambda g: g.title.lower())
@@ -122,16 +236,36 @@ def _detect_label_for_entry(entry, shared_folders):
     return label or "Standard Edition"
 
 
-def group_duplicate_movies(adapter, groups, retention=3):
-    """
-    Merge each DuplicateGroup into a single primary movie with multiple videoversion rows.
-    Takes a backup before modifying and runs inside a transaction.
-    Returns (merged_movies_count, merged_files_count, backup_info).
-    """
+def _group_duplicate_items(adapter, groups, media_type, id_col, orphan_tables, retention=3):
     if not groups:
         return 0, 0, None
 
-    backup_info = BackupManager(adapter, retention=retention).create_backup()
+    tables = set(adapter.get_tables())
+    rel_tables = [t for t in orphan_tables if t in tables]
+    extra_backup_tables = [media_type] + rel_tables
+
+    all_media_ids = []
+    sec_media_ids = []
+    all_file_ids = []
+    for g in groups:
+        all_media_ids.append(g.primary[id_col])
+        all_file_ids.append(g.primary["idFile"])
+        for sec in g.secondaries:
+            all_media_ids.append(sec[id_col])
+            sec_media_ids.append(sec[id_col])
+            all_file_ids.append(sec["idFile"])
+
+    row_scopes = [
+        {"table": media_type, "col": id_col, "ids": all_media_ids},
+        {"table": "videoversion", "col": "idFile", "ids": all_file_ids},
+    ]
+    for rt in rel_tables:
+        row_scopes.append({"table": rt, "col": "media_id", "media_type": media_type, "ids": sec_media_ids})
+
+    backup_info = BackupManager(adapter, retention=retention).create_backup(
+        extra_tables=extra_backup_tables,
+        row_scopes=row_scopes
+    )
 
     try:
         type_rows = adapter.query("SELECT id, name FROM videoversiontype WHERE itemType = 1")
@@ -152,7 +286,6 @@ def group_duplicate_movies(adapter, groups, retention=3):
             max_id = next_id
             return next_id
 
-        # Track shared folders across all entries
         folder_counts = {}
         for g in groups:
             for e in [g.primary] + g.secondaries:
@@ -163,61 +296,179 @@ def group_duplicate_movies(adapter, groups, retention=3):
 
         existing_vv = {r["idFile"] for r in adapter.query("SELECT idFile FROM videoversion")}
 
-        merged_movies = 0
+        merged_items = 0
         merged_files = 0
 
         for g in groups:
-            primary_id = g.primary["idMovie"]
-            # Ensure primary file has a videoversion entry
+            primary_id = g.primary[id_col]
             if g.primary["idFile"] not in existing_vv:
                 p_label = _detect_label_for_entry(g.primary, shared_folders)
                 p_type_id = resolve_type_id(p_label)
                 adapter.execute(
-                    "INSERT INTO videoversion (idFile, idMedia, media_type, itemType, idType) VALUES (%s, %s, 'movie', 1, %s)",
-                    (g.primary["idFile"], primary_id, p_type_id)
+                    "INSERT INTO videoversion (idFile, idMedia, media_type, itemType, idType) "
+                    "VALUES (%s, %s, %s, 1, %s)",
+                    (g.primary["idFile"], primary_id, media_type, p_type_id)
                 )
                 existing_vv.add(g.primary["idFile"])
 
             for sec in g.secondaries:
-                sec_id = sec["idMovie"]
+                sec_id = sec[id_col]
                 sec_file = sec["idFile"]
 
-                if sec_file in existing_vv:
-                    # Keep existing custom type if already non-standard, else detect
-                    if sec.get("existing_type_id") and sec["existing_type_id"] != 40400:
-                        adapter.execute(
-                            "UPDATE videoversion SET idMedia = %s, media_type = 'movie', itemType = 1 WHERE idFile = %s",
-                            (primary_id, sec_file)
-                        )
+                if sec_file != g.primary["idFile"]:
+                    if sec_file in existing_vv:
+                        if sec.get("existing_type_id") and sec["existing_type_id"] != 40400:
+                            adapter.execute(
+                                "UPDATE videoversion SET idMedia = %s, media_type = %s, itemType = 1 WHERE idFile = %s",
+                                (primary_id, media_type, sec_file)
+                            )
+                        else:
+                            s_label = _detect_label_for_entry(sec, shared_folders)
+                            s_type_id = resolve_type_id(s_label)
+                            adapter.execute(
+                                "UPDATE videoversion SET idMedia = %s, media_type = %s, itemType = 1, idType = %s WHERE idFile = %s",
+                                (primary_id, media_type, s_type_id, sec_file)
+                            )
                     else:
                         s_label = _detect_label_for_entry(sec, shared_folders)
                         s_type_id = resolve_type_id(s_label)
                         adapter.execute(
-                            "UPDATE videoversion SET idMedia = %s, media_type = 'movie', itemType = 1, idType = %s WHERE idFile = %s",
-                            (primary_id, s_type_id, sec_file)
+                            "INSERT INTO videoversion (idFile, idMedia, media_type, itemType, idType) "
+                            "VALUES (%s, %s, %s, 1, %s)",
+                            (sec_file, primary_id, media_type, s_type_id)
                         )
-                else:
-                    s_label = _detect_label_for_entry(sec, shared_folders)
-                    s_type_id = resolve_type_id(s_label)
-                    adapter.execute(
-                        "INSERT INTO videoversion (idFile, idMedia, media_type, itemType, idType) VALUES (%s, %s, 'movie', 1, %s)",
-                        (sec_file, primary_id, s_type_id)
-                    )
-                    existing_vv.add(sec_file)
+                        existing_vv.add(sec_file)
 
-                # Remove duplicate movie entry and its uniqueid metadata
-                adapter.execute("DELETE FROM uniqueid WHERE media_id = %s AND media_type = 'movie'", (sec_id,))
-                adapter.execute("DELETE FROM movie WHERE idMovie = %s", (sec_id,))
+                for rel_tbl in rel_tables:
+                    adapter.execute(
+                        "DELETE FROM {} WHERE media_id = %s AND media_type = %s".format(rel_tbl),
+                        (sec_id, media_type)
+                    )
+                adapter.execute(
+                    "DELETE FROM {} WHERE {} = %s".format(media_type, id_col),
+                    (sec_id,)
+                )
                 merged_files += 1
 
-            merged_movies += 1
+            merged_items += 1
 
         adapter.commit()
-        log("Grouped {} duplicate movies ({} extra files merged into versions).".format(
-            merged_movies, merged_files
+        log("Grouped {} duplicate {}s ({} extra files merged into versions).".format(
+            merged_items, media_type, merged_files
         ))
-        return merged_movies, merged_files, backup_info
+        return merged_items, merged_files, backup_info
     except Exception as e:
-        log("Error grouping duplicate movies, rolling back: {}".format(e), "error")
+        log("Error grouping duplicate {}s, rolling back: {}".format(media_type, e), "error")
+        adapter.rollback()
+        raise
+
+
+def group_duplicate_movies(adapter, groups, retention=3):
+    """
+    Merge each movie DuplicateGroup into a single primary movie with multiple videoversion rows.
+    Returns (merged_movies_count, merged_files_count, backup_info).
+    """
+    return _group_duplicate_items(
+        adapter,
+        groups=groups,
+        media_type="movie",
+        id_col="idMovie",
+        orphan_tables=ORPHAN_MOVIE_TABLES,
+        retention=retention
+    )
+
+
+def group_duplicate_episodes(adapter, groups, retention=3):
+    """
+    Merge each episode DuplicateGroup into a single primary episode with multiple videoversion rows.
+    Returns (merged_episodes_count, merged_files_count, backup_info).
+    """
+    return _group_duplicate_items(
+        adapter,
+        groups=groups,
+        media_type="episode",
+        id_col="idEpisode",
+        orphan_tables=ORPHAN_EPISODE_TABLES,
+        retention=retention
+    )
+
+
+def find_orphaned_videoversions(adapter):
+    """
+    Detect dangling `videoversion` rows whose `idFile` is missing from `files`, or whose
+    `idMedia` no longer exists in `movie` / `episode`.
+    Returns list of dicts with `idFile`, `idMedia`, `media_type`, `type_name`, `reason`.
+    """
+    tables = set(adapter.get_tables())
+    if "videoversion" not in tables:
+        return []
+
+    sql = """
+    SELECT
+        v.idFile,
+        v.idMedia,
+        v.media_type,
+        v.idType,
+        vt.name AS type_name,
+        f.idFile AS existing_file_id,
+        m.idMovie AS existing_movie_id,
+        e.idEpisode AS existing_episode_id
+    FROM videoversion v
+    LEFT JOIN videoversiontype vt ON v.idType = vt.id
+    LEFT JOIN files f ON v.idFile = f.idFile
+    LEFT JOIN movie m ON v.media_type = 'movie' AND v.idMedia = m.idMovie
+    LEFT JOIN episode e ON v.media_type = 'episode' AND v.idMedia = e.idEpisode
+    ORDER BY v.media_type ASC, v.idMedia ASC, v.idFile ASC
+    """
+    rows = adapter.query(sql)
+    orphans = []
+    for r in rows:
+        mtype = (r.get("media_type") or "").strip().lower()
+        reasons = []
+        if r.get("existing_file_id") is None:
+            reasons.append("missing file (idFile={})".format(r.get("idFile")))
+        if mtype == "movie" and r.get("existing_movie_id") is None:
+            reasons.append("missing movie (idMovie={})".format(r.get("idMedia")))
+        elif mtype == "episode" and r.get("existing_episode_id") is None:
+            reasons.append("missing episode (idEpisode={})".format(r.get("idMedia")))
+
+        if reasons:
+            orphans.append({
+                "idFile": r.get("idFile"),
+                "idMedia": r.get("idMedia"),
+                "media_type": r.get("media_type") or "",
+                "type_name": r.get("type_name") or "Standard Edition",
+                "reason": ", ".join(reasons),
+            })
+    return orphans
+
+
+def clean_orphaned_videoversions(adapter, orphans=None, retention=3):
+    """
+    Delete dangling `videoversion` rows safely after creating a backup snapshot.
+    Returns `(deleted_count, backup_info)`.
+    """
+    if orphans is None:
+        orphans = find_orphaned_videoversions(adapter)
+    if not orphans:
+        return 0, None
+
+    file_ids = [o["idFile"] for o in orphans if o.get("idFile") is not None]
+    row_scopes = [{"table": "videoversion", "col": "idFile", "ids": file_ids}] if file_ids else None
+    backup_info = BackupManager(adapter, retention=retention).create_backup(row_scopes=row_scopes)
+
+    deleted = 0
+    try:
+        for o in orphans:
+            adapter.execute(
+                "DELETE FROM videoversion WHERE idFile = %s AND idMedia = %s AND media_type = %s",
+                (o["idFile"], o["idMedia"], o["media_type"])
+            )
+            deleted += 1
+        adapter.commit()
+        log("Cleaned {} orphaned videoversion rows.".format(deleted))
+        return deleted, backup_info
+    except Exception as e:
+        log("Error cleaning orphaned videoversions, rolling back: {}".format(e), "error")
         adapter.rollback()
         raise
