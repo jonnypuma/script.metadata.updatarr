@@ -15,6 +15,44 @@ from lib.path_filter import get_exclusion_tokens, is_path_excluded
 from lib.audit_manager import FieldLockManager
 
 
+def reset_version_scan_cache(db_key=None):
+    """
+    Reset cached incremental Video Versions scan state (`scan_state.json`).
+    When `db_key` is provided, clears only that database's entry; otherwise clears all databases.
+    Returns the number of cleared file IDs.
+    """
+    addon_data = translate_path("special://profile/addon_data/script.metadata.updatarr/")
+    path = os.path.join(addon_data, "scan_state.json")
+    if not os.path.exists(path):
+        return 0
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        if not isinstance(data, dict):
+            return 0
+    except Exception:
+        return 0
+
+    cleared = 0
+    if db_key:
+        prev = data.pop(db_key, None)
+        if isinstance(prev, list):
+            cleared = len(prev)
+    else:
+        for v in data.values():
+            if isinstance(v, list):
+                cleared += len(v)
+        data = {}
+
+    try:
+        make_dirs(os.path.dirname(path))
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(data, f)
+    except Exception as e:
+        log("Could not update scan_state.json: {}".format(e), "warning")
+    return cleared
+
+
 class PlannedChange:
     def __init__(self, id_media, media_type, title, id_file, filename, current_type, target_type, in_videoversion):
         self.id_media = id_media

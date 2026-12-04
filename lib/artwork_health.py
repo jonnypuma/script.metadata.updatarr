@@ -8,19 +8,37 @@ stale entries in Kodi's local `Textures*.db` thumbnail cache.
 import urllib.request
 import urllib.error
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from lib.kodi_compat import log
+from lib.kodi_compat import log, file_exists
 from lib.backup_manager import BackupManager
 from lib.tmdbhelper_client import TMDbFallbackClient, RateLimiter
 from lib.fanart_client import FanartTVClient
 from lib.omdb_client import OMDbFallbackClient, OMDB_SAFE_DAILY_LIMIT
 from lib.path_filter import get_exclusion_tokens, is_path_excluded
-from lib.audit_manager import FieldLockManager
+from lib.audit_manager import FieldLockManager, AuditManager
 from lib.texture_cache import invalidate_texture_urls
 
 
 SUPPORTED_ART_MEDIA_TYPES = ("movie", "tvshow", "season", "episode", "set")
+VIRTUAL_ART_SCHEMES = ("image://", "special://", "resource://", "plugin://", "addons://")
+MEDIA_TYPE_TO_TABLE = {
+    "movie": ("movie", "idMovie"),
+    "tvshow": ("tvshow", "idShow"),
+    "season": ("seasons", "idSeason"),
+    "episode": ("episode", "idEpisode"),
+    "set": ("sets", "idSet"),
+}
 ART_HEAD_RPS = 15
 ART_HEAD_WORKERS = 6
+
+
+def is_local_or_network_art_path(url):
+    u = (url or "").strip()
+    if not u:
+        return False
+    low = u.lower()
+    if low.startswith(("http://", "https://")) or low.startswith(VIRTUAL_ART_SCHEMES):
+        return False
+    return True
 
 
 def check_artwork_url_status(url, timeout=8, rate_limiter=None):
@@ -34,7 +52,7 @@ def check_artwork_url_status(url, timeout=8, rate_limiter=None):
         return True, 0
 
     headers = {
-        "User-Agent": "MetadataUpdatarr/0.4 (+Kodi)",
+        "User-Agent": "MetadataUpdatarr/0.5 (+Kodi)",
         "Accept": "image/*,*/*;q=0.8",
     }
 
@@ -209,6 +227,8 @@ def _resolve_replacement_art(
             tmdb_id = tmdb_client.resolve_tmdb_id_from_imdb(imdb_id, media_type="tvshow")
         if tmdb_id and tmdb_client and tmdb_client.is_available():
             det = tmdb_client.get_tvshow_details(tmdb_id) or {}
+            if not tvdb_id and det.get("tvdb_id"):
+                tvdb_id = det["tvdb_id"]
             cand = (det.get("art") or {}).get(art_type)
             if cand:
                 candidates.append((cand, "TMDB"))
@@ -224,6 +244,7 @@ def _resolve_replacement_art(
         s_num = sinfo.get("season")
         show_uids = ctx["uids"].get(("tvshow", sid)) or {}
         tmdb_id = show_uids.get("tmdb") or ""
+        tvdb_id = show_uids.get("tvdb") or ""
         if not tmdb_id and show_uids.get("imdb") and tmdb_client and tmdb_client.is_available():
             tmdb_id = tmdb_client.resolve_tmdb_id_from_imdb(show_uids["imdb"], media_type="tvshow")
         if tmdb_id and s_num is not None and tmdb_client and tmdb_client.is_available():
@@ -231,6 +252,11 @@ def _resolve_replacement_art(
             cand = (det.get("art") or {}).get(art_type)
             if cand:
                 candidates.append((cand, "TMDB"))
+        if tvdb_id and s_num is not None and fanart_client and fanart_client.is_available():
+            fa = fanart_client.get_season_art(tvdb_id, s_num) or {}
+            cand = fa.get(art_type)
+            if cand:
+                candidates.append((cand, "Fanart.tv"))
 
     elif mtype == "episode":
         einfo = ctx["episode"].get(mid) or {}
@@ -277,21 +303,33 @@ def _resolve_replacement_art(
     return "", ""
 
 
-def scan_broken_artwork(adapter, settings=None, progress_callback=None, url_checker=None):
+def scan_broken_artwork(
+    adapter,
+    settings=None,
+    progress_callback=None,
+    url_checker=None,
+    include_remote=True,
+    include_local=False,
+    local_exists_checker=None
+):
     """
-    Scan remote HTTP/HTTPS URLs in `art` for dead `404`/`410` links and look up fresh replacements.
-    Returns `(broken_items, total_checked_urls)`.
-    Each item in `broken_items` is a dict:
-      `{"media_id", "media_type", "art_type", "label", "dead_url", "status_code", "new_url", "source"}`
+    Scan remote HTTP/HTTPS URLs (for `404`/`410`) and optionally local/SMB paths (for missing files)
+    in Kodi's `art` table, then look up live replacement artwork from TMDB / Fanart.tv / OMDb.
+    For local/SMB checks, parent media folders are verified first so an offline NAS/drive never
+    causes false positives.
+    Returns `(broken_items, total_checked_entries)`.
     """
     tables = set(adapter.get_tables())
-    if "art" not in tables:
+    if "art" not in tables or (not include_remote and not include_local):
         return [], 0
 
-    rows = adapter.query(
-        "SELECT media_id, media_type, type, url FROM art "
-        "WHERE url LIKE 'http://%' OR url LIKE 'https://%'"
-    )
+    if include_local:
+        rows = adapter.query("SELECT media_id, media_type, type, url FROM art WHERE url IS NOT NULL AND TRIM(url) != ''")
+    else:
+        rows = adapter.query(
+            "SELECT media_id, media_type, type, url FROM art "
+            "WHERE url LIKE 'http://%' OR url LIKE 'https://%'"
+        )
     if not rows:
         return [], 0
 
@@ -301,8 +339,10 @@ def scan_broken_artwork(adapter, settings=None, progress_callback=None, url_chec
     lock_mgr = FieldLockManager(db_key)
 
     filtered_rows = []
-    unique_urls = []
-    seen_urls = set()
+    unique_remote_urls = []
+    seen_remote = set()
+    local_candidates = []  # list of (url, parent_media_path)
+    seen_local = set()
 
     for r in rows:
         mtype = (r.get("media_type") or "").strip().lower()
@@ -311,45 +351,79 @@ def scan_broken_artwork(adapter, settings=None, progress_callback=None, url_chec
         url = (r.get("url") or "").strip()
         if mtype not in SUPPORTED_ART_MEDIA_TYPES or not url or not art_type:
             continue
+        is_http = url.lower().startswith(("http://", "https://"))
+        is_local = is_local_or_network_art_path(url)
+        if is_http and not include_remote:
+            continue
+        if not is_http and not (include_local and is_local):
+            continue
         if lock_mgr.is_locked(mtype, mid, "art"):
             continue
         item_ctx = (ctx.get(mtype) or {}).get(mid)
         if item_ctx is None:
             continue
-        if excl_tokens and is_path_excluded(item_ctx.get("path"), precomputed_tokens=excl_tokens):
+        parent_path = item_ctx.get("path") or ""
+        if excl_tokens and is_path_excluded(parent_path, precomputed_tokens=excl_tokens):
             continue
         filtered_rows.append((mid, mtype, art_type, url, item_ctx.get("label") or "{} #{}".format(mtype, mid)))
-        if url not in seen_urls:
-            seen_urls.add(url)
-            unique_urls.append(url)
+        if is_http:
+            if url not in seen_remote:
+                seen_remote.add(url)
+                unique_remote_urls.append(url)
+        else:
+            if url not in seen_local:
+                seen_local.add(url)
+                local_candidates.append((url, parent_path))
 
-    if not unique_urls:
+    total_targets = len(unique_remote_urls) + len(local_candidates)
+    if total_targets == 0:
         return [], 0
 
     limiter = RateLimiter(max_requests=ART_HEAD_RPS, window_seconds=1.0)
     checker = url_checker or (lambda u: check_artwork_url_status(u, rate_limiter=limiter))
+    local_checker = local_exists_checker or file_exists
 
     dead_url_codes = {}
-    total_urls = len(unique_urls)
     checked_done = 0
 
-    with ThreadPoolExecutor(max_workers=ART_HEAD_WORKERS) as pool:
-        future_map = {pool.submit(checker, u): u for u in unique_urls}
-        for fut in as_completed(future_map):
-            u = future_map[fut]
+    if unique_remote_urls:
+        with ThreadPoolExecutor(max_workers=ART_HEAD_WORKERS) as pool:
+            future_map = {pool.submit(checker, u): u for u in unique_remote_urls}
+            for fut in as_completed(future_map):
+                u = future_map[fut]
+                checked_done += 1
+                try:
+                    alive, code = fut.result()
+                    if not alive:
+                        dead_url_codes[u] = code
+                except Exception:
+                    pass
+                if progress_callback and (checked_done % 10 == 0 or checked_done == total_targets):
+                    if progress_callback(checked_done, total_targets, "Checking artwork URLs ({}/{})".format(checked_done, total_targets)):
+                        return [], checked_done
+
+    if local_candidates:
+        folder_reachable = {}
+        for lpath, parent_path in local_candidates:
             checked_done += 1
             try:
-                alive, code = fut.result()
-                if not alive:
-                    dead_url_codes[u] = code
+                # Guard against offline NAS/unmounted drive: verify media folder exists first
+                if parent_path:
+                    pnorm = parent_path.rstrip("/\\") + "/"
+                    if pnorm not in folder_reachable:
+                        folder_reachable[pnorm] = bool(local_checker(parent_path))
+                    if not folder_reachable[pnorm]:
+                        continue
+                if not local_checker(lpath):
+                    dead_url_codes[lpath] = "MISSING_FILE"
             except Exception:
                 pass
-            if progress_callback and (checked_done % 10 == 0 or checked_done == total_urls):
-                if progress_callback(checked_done, total_urls, "Checking artwork URLs ({}/{})".format(checked_done, total_urls)):
+            if progress_callback and (checked_done % 10 == 0 or checked_done == total_targets):
+                if progress_callback(checked_done, total_targets, "Checking local/SMB artwork ({}/{})".format(checked_done, total_targets)):
                     return [], checked_done
 
     if not dead_url_codes:
-        return [], total_urls
+        return [], total_targets
 
     # Initialize replacement providers lazily
     lang = (getattr(settings, "tmdb_language", None) or getattr(settings, "metadata_language", None) or "en-US") if settings else "en-US"
@@ -394,13 +468,14 @@ def scan_broken_artwork(adapter, settings=None, progress_callback=None, url_chec
             "source": src,
         })
 
-    return broken_items, total_urls
+    return broken_items, total_targets
 
 
 def repair_broken_artwork(adapter, broken_items, remove_unresolvable=False, retention=3):
     """
     Apply artwork URL replacements (and optionally remove dead URLs that have no replacement)
-    inside a backup-protected transaction, then invalidate stale entries in `Textures*.db`.
+    inside a backup-protected transaction, record repairs in `AuditManager`, and invalidate
+    stale entries in `Textures*.db`.
     Returns `(replaced_count, removed_count, backup_info)`.
     """
     actionable = [
@@ -423,6 +498,9 @@ def repair_broken_artwork(adapter, broken_items, remove_unresolvable=False, rete
         row_scopes=row_scopes
     )
 
+    db_key = adapter.get_display_name() if hasattr(adapter, "get_display_name") else "default"
+    audit_mgr = AuditManager(db_key)
+
     replaced = 0
     removed = 0
     invalidated_urls = []
@@ -430,22 +508,47 @@ def repair_broken_artwork(adapter, broken_items, remove_unresolvable=False, rete
         for it in actionable:
             dead_url = it["dead_url"]
             new_url = it.get("new_url") or ""
+            mtype = it["media_type"]
+            mid = it["media_id"]
+            atype = it["art_type"]
+            tbl, id_col = MEDIA_TYPE_TO_TABLE.get(mtype, (mtype, "id"))
             if new_url:
                 adapter.execute(
                     "UPDATE art SET url = %s WHERE media_id = %s AND media_type = %s AND type = %s AND url = %s",
-                    (new_url, it["media_id"], it["media_type"], it["art_type"], dead_url)
+                    (new_url, mid, mtype, atype, dead_url)
                 )
                 replaced += 1
                 invalidated_urls.append(dead_url)
+                audit_mgr.record_change(
+                    media_type=mtype,
+                    media_id=mid,
+                    target_table=tbl,
+                    id_col=id_col,
+                    label=it.get("label") or "{} #{}".format(mtype, mid),
+                    source=it.get("source") or "ArtworkHealth",
+                    field_diffs={},
+                    extras=["art_repaired({})".format(atype)],
+                )
             elif remove_unresolvable:
                 adapter.execute(
                     "DELETE FROM art WHERE media_id = %s AND media_type = %s AND type = %s AND url = %s",
-                    (it["media_id"], it["media_type"], it["art_type"], dead_url)
+                    (mid, mtype, atype, dead_url)
                 )
                 removed += 1
                 invalidated_urls.append(dead_url)
+                audit_mgr.record_change(
+                    media_type=mtype,
+                    media_id=mid,
+                    target_table=tbl,
+                    id_col=id_col,
+                    label=it.get("label") or "{} #{}".format(mtype, mid),
+                    source="ArtworkHealth",
+                    field_diffs={},
+                    extras=["art_removed_dead({})".format(atype)],
+                )
 
         adapter.commit()
+        audit_mgr.save()
     except Exception as e:
         log("Error repairing broken artwork, rolling back: {}".format(e), "error")
         adapter.rollback()
@@ -456,3 +559,53 @@ def repair_broken_artwork(adapter, broken_items, remove_unresolvable=False, rete
 
     log("Broken artwork repair finished: {} replaced, {} dead links removed.".format(replaced, removed))
     return replaced, removed, backup_info
+
+
+def sync_artwork_repairs_to_secondary(adapter, broken_items, remove_unresolvable=False, retention=3):
+    """
+    Replay verified dead->replacement artwork URL fixes onto a secondary MariaDB schema
+    without re-running network URL probes. Matches rows by `(media_type, type, url)`.
+    Returns `(replaced_count, removed_count)`.
+    """
+    tables = set(adapter.get_tables())
+    if "art" not in tables or not broken_items:
+        return 0, 0
+
+    # Deduplicate verified (media_type, art_type, dead_url) -> (new_url, source)
+    rules = {}
+    for it in broken_items:
+        if it.get("new_url") or remove_unresolvable:
+            key = (it["media_type"], it["art_type"], it["dead_url"])
+            rules[key] = (it.get("new_url") or "", it.get("source") or "ArtworkHealth")
+    if not rules:
+        return 0, 0
+
+    dead_urls = sorted({k[2] for k in rules.keys()})
+    matched_items = []
+    for i in range(0, len(dead_urls), 200):
+        chunk = dead_urls[i:i + 200]
+        ph = ",".join(["%s"] * len(chunk))
+        rows = adapter.query(
+            "SELECT media_id, media_type, type, url FROM art WHERE url IN ({})".format(ph),
+            tuple(chunk)
+        )
+        for r in rows:
+            rk = ((r.get("media_type") or "").strip().lower(), (r.get("type") or "").strip(), (r.get("url") or "").strip())
+            if rk in rules:
+                new_url, src = rules[rk]
+                matched_items.append({
+                    "media_id": r["media_id"],
+                    "media_type": rk[0],
+                    "art_type": rk[1],
+                    "label": "{} #{}".format(rk[0], r["media_id"]),
+                    "dead_url": rk[2],
+                    "new_url": new_url,
+                    "source": src,
+                })
+
+    if not matched_items:
+        return 0, 0
+    rep, rem, _ = repair_broken_artwork(
+        adapter, matched_items, remove_unresolvable=remove_unresolvable, retention=retention
+    )
+    return rep, rem

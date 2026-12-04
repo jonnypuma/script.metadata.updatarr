@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <addon id="script.metadata.updatarr"
        name="Metadata Updatarr"
-       version="0.4.0"
+       version="0.5.0"
        provider-name="Skippy-McSkipface">
   <requires>
     <import addon="xbmc.python" version="3.0.0"/>
@@ -24,7 +24,7 @@
     <source>https://github.com/jonnypuma/script.metadata.updatarr</source>
     <website>https://github.com/jonnypuma/script.metadata.updatarr</website>
     <summary lang="en_GB">Unified Kodi metadata, artwork, localized age ratings &amp; Video Versions updater.</summary>
-    <description lang="en_GB">Metadata Updatarr combines Video Versions management (NFO/filename edition detection, quality badges, duplicate movie &amp; TV episode grouping, orphaned version cleanup, bulk auto-selected default versions, custom mapping editor, label normalization) with comprehensive library enrichment (season/movie/set/TV/episode plots &amp; titles, smart retry backoff, country-specific age ratings, primary + fallback languages, directors/writers/cast/trailers/countries, missing &amp; broken 404 artwork repair with Textures.db invalidation, streamdetails, path exclusions, and per-item field locking &amp; audit revert). Supports SQLite and single/multi-schema MariaDB/MySQL with fast differential &amp; full 3+ backup retention.</description>
+    <description lang="en_GB">Metadata Updatarr combines Video Versions management (NFO/filename edition detection, quality badges, duplicate movie &amp; TV episode grouping, orphaned version cleanup, bulk auto-selected default versions, custom mapping editor, label normalization) with comprehensive library enrichment (season/movie/set/TV/episode plots, TV status, release dates, original titles, episode guest cast, optional TMDB keyword tags, automatic IMDb/TVDB ID backfill, extended Fanart.tv artwork, smart retry backoff, country-specific age ratings, primary + fallback languages, directors/writers/cast/trailers/countries, missing &amp; broken 404/local artwork repair with Textures.db invalidation, sidecar .nfo write-back export, centralized locks/audit &amp; scan cache manager, path exclusions, and per-item field locking &amp; revert). Supports SQLite and single/multi-schema MariaDB/MySQL with fast differential &amp; full 3+ backup retention.</description>
     <assets>
       <icon>icon.png</icon>
       <fanart>fanart.jpg</fanart>

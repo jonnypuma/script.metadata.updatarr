@@ -560,11 +560,25 @@ class TMDbFallbackClient:
             "art": self._extract_artwork(data, media_type="season"),
         }
 
+    def _extract_keywords(self, data, limit=10):
+        kw_block = (data or {}).get("keywords") or {}
+        raw_list = kw_block.get("keywords") or kw_block.get("results") or []
+        out = []
+        seen = set()
+        for item in raw_list:
+            name = (item.get("name") or "").strip() if isinstance(item, dict) else ""
+            if name and name.lower() not in seen:
+                seen.add(name.lower())
+                out.append(name)
+                if len(out) >= limit:
+                    break
+        return out
+
     def get_movie_details(self, tmdb_id):
         if not tmdb_id:
             return None
         base_ep = "movie/{}".format(tmdb_id)
-        ep = "{}?append_to_response=credits,release_dates,images,translations,videos&include_image_language={}".format(
+        ep = "{}?append_to_response=credits,release_dates,images,translations,videos,external_ids,keywords&include_image_language={}".format(
             base_ep, self._image_lang_param()
         )
         data = self._request_json(ep)
@@ -577,14 +591,19 @@ class TMDbFallbackClient:
         credits = data.get("credits") or {}
         directors, writers = self._extract_crew(credits.get("crew"))
         coll = data.get("belongs_to_collection") or {}
+        ext_ids = data.get("external_ids") or {}
+        imdb_id = (data.get("imdb_id") or ext_ids.get("imdb_id") or "").strip()
         return {
             "plot": self._pick_with_fallback(data.get("overview"), data, "overview", base_endpoint=base_ep),
             "tagline": self._pick_with_fallback(data.get("tagline"), data, "tagline", base_endpoint=base_ep),
+            "original_title": (data.get("original_title") or "").strip(),
+            "premiered": (data.get("release_date") or "").strip(),
             "runtime_sec": str(int(runtime_min) * 60) if runtime_min else "",
             "mpaa": self._extract_movie_mpaa(data),
             "genres": genres,
             "studios": studios,
             "countries": countries,
+            "tags": self._extract_keywords(data),
             "trailer": self._extract_trailer_url(data),
             "cast": self._extract_cast(credits),
             "directors": directors,
@@ -592,6 +611,7 @@ class TMDbFallbackClient:
             "art": self._extract_artwork(data, media_type="movie"),
             "collection_id": str(coll["id"]) if coll.get("id") else "",
             "collection_name": (coll.get("name") or "").strip(),
+            "imdb_id": imdb_id,
         }
 
     def get_collection_details(self, collection_id):
@@ -614,7 +634,7 @@ class TMDbFallbackClient:
         if not tmdb_id:
             return None
         base_ep = "tv/{}".format(tmdb_id)
-        ep = "{}?append_to_response=credits,content_ratings,images,translations&include_image_language={}".format(
+        ep = "{}?append_to_response=credits,content_ratings,images,translations,external_ids,keywords&include_image_language={}".format(
             base_ep, self._image_lang_param()
         )
         data = self._request_json(ep)
@@ -624,13 +644,22 @@ class TMDbFallbackClient:
         studios = [n["name"].strip() for n in (data.get("networks") or []) if n.get("name")]
         if not studios:
             studios = [p["name"].strip() for p in (data.get("production_companies") or []) if p.get("name")]
+        ext_ids = data.get("external_ids") or {}
+        imdb_id = (ext_ids.get("imdb_id") or "").strip()
+        raw_tvdb = ext_ids.get("tvdb_id")
+        tvdb_id = str(raw_tvdb).strip() if raw_tvdb not in (None, "", 0, "0") else ""
         return {
             "plot": self._pick_with_fallback(data.get("overview"), data, "overview", base_endpoint=base_ep),
             "mpaa": self._extract_tv_mpaa(data),
+            "status": (data.get("status") or "").strip(),
+            "premiered": (data.get("first_air_date") or "").strip(),
             "genres": genres,
             "studios": studios,
+            "tags": self._extract_keywords(data),
             "cast": self._extract_cast(data.get("credits")),
             "art": self._extract_artwork(data, media_type="tvshow"),
+            "imdb_id": imdb_id,
+            "tvdb_id": tvdb_id,
         }
 
     def get_episode_details(self, show_tmdb_id, season_num, episode_num):

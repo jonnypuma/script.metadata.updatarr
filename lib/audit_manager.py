@@ -105,6 +105,31 @@ class FieldLockManager:
                 db_map.pop(key, None)
         self.save()
 
+    def list_all_locks(self):
+        """Return sorted list of `(media_type, media_id, locked_fields)` for this database."""
+        db_map = self._data.get(self.db_key) or {}
+        items = []
+        for key, fields in db_map.items():
+            if not fields or ":" not in key:
+                continue
+            mtype, _, mid_str = key.partition(":")
+            try:
+                mid = int(mid_str)
+            except ValueError:
+                continue
+            items.append((mtype, mid, list(fields)))
+        items.sort(key=lambda x: (x[0], x[1]))
+        return items
+
+    def clear_all_locks(self):
+        """Remove all field locks for this database and return count of cleared items."""
+        db_map = self._data.get(self.db_key) or {}
+        count = len(db_map)
+        if count:
+            self._data[self.db_key] = {}
+            self.save()
+        return count
+
 
 class AuditManager:
     """
@@ -217,3 +242,22 @@ class AuditManager:
         if not fields and not entry.get("extras"):
             db_map.pop(key, None)
         self.save()
+
+    def list_recent_audits(self, limit=50):
+        """Return recent `(item_key, entry_dict)` pairs sorted newest-first."""
+        db_map = self._data.get(self.db_key) or {}
+        sorted_items = sorted(
+            db_map.items(),
+            key=lambda kv: (kv[1].get("updated_at") or ""),
+            reverse=True
+        )
+        return sorted_items[:limit] if limit else sorted_items
+
+    def clear_audit_history(self):
+        """Clear audit history for this database and return count of cleared entries."""
+        db_map = self._data.get(self.db_key) or {}
+        count = len(db_map)
+        if count:
+            self._data[self.db_key] = {}
+            self.save()
+        return count

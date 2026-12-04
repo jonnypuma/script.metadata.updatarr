@@ -25,6 +25,7 @@ from lib.backup_manager import BackupManager
 from lib.default_version_manager import swap_default_version
 from lib.metadata_updater import MetadataUpdater
 from lib.audit_manager import FieldLockManager, AuditManager
+from lib.nfo_exporter import export_item_nfo
 
 try:
     import xbmc
@@ -35,12 +36,35 @@ except ImportError:
 
 
 LOCKABLE_FIELDS_BY_TYPE = {
-    "movie": ["plot", "tagline", "mpaa", "runtime", "genres", "studios", "countries", "trailer", "set", "directors", "writers", "cast", "art", "version"],
-    "tvshow": ["plot", "mpaa", "genres", "studios", "cast", "art"],
+    "movie": [
+        "plot", "tagline", "originaltitle", "premiered", "mpaa", "runtime",
+        "genres", "studios", "countries", "tags", "trailer", "set",
+        "directors", "writers", "cast", "art", "version"
+    ],
+    "tvshow": ["plot", "status", "premiered", "mpaa", "genres", "studios", "tags", "cast", "art"],
     "season": ["plot", "name", "art"],
-    "episode": ["title", "plot", "runtime", "directors", "writers", "art", "version"],
+    "episode": ["title", "plot", "runtime", "directors", "writers", "cast", "art", "version"],
     "set": ["overview", "name", "art"],
 }
+
+
+INTEGER_REVERT_COLUMNS = {
+    ("movie", "idSet"),
+    ("seasons", "season"),
+}
+
+
+def _coerce_revert_value(target_table, col, old_val):
+    """Coerce empty/string values cleanly for integer columns so MariaDB strict mode never errors."""
+    if (target_table, col) in INTEGER_REVERT_COLUMNS:
+        raw = "" if old_val is None else str(old_val).strip()
+        if not raw:
+            return 0
+        try:
+            return int(raw)
+        except ValueError:
+            return 0
+    return "" if old_val is None else old_val
 
 
 def _handle_single_item_metadata_scan(adapter, settings, media_type, id_media, title):
@@ -267,32 +291,45 @@ def _handle_update_version_tags(adapter, settings, rows, media_type, id_media, t
             continue
 
         norm_target = target_name.strip()
-        if norm_target.lower() in type_dict:
+        is_new_type = norm_target.lower() not in type_dict
+        if is_new_type:
+            target_id = 40801 if max_type_id < 40800 else (max_type_id + 1)
+        else:
             target_id = type_dict[norm_target.lower()]
-        else:
-            next_id = 40801 if max_type_id < 40800 else (max_type_id + 1)
-            adapter.execute(
-                "INSERT INTO videoversiontype (id, name, owner, itemType) VALUES (%s, %s, 2, 1)",
-                (next_id, norm_target)
-            )
-            target_id = next_id
-            max_type_id = next_id
-            type_dict[norm_target.lower()] = next_id
 
+        # Create row-scoped backup BEFORE any DB write so MariaDB DDL cannot implicitly commit inserts
+        row_scopes = [{"table": "videoversion", "col": "idFile", "ids": [int(id_file)]}]
+        extra_tbls = []
+        if is_new_type:
+            row_scopes.append({"table": "videoversiontype", "col": "id", "ids": [int(target_id)]})
+            extra_tbls.append("videoversiontype")
         mgr = BackupManager(adapter, retention=settings.backup_retention)
-        mgr.create_backup()
+        mgr.create_backup(extra_tables=extra_tbls or None, row_scopes=row_scopes)
 
-        if in_videoversion:
-            adapter.execute(
-                "UPDATE videoversion SET idType = %s WHERE idFile = %s AND media_type = %s",
-                (target_id, id_file, media_type)
-            )
-        else:
-            adapter.execute(
-                "INSERT INTO videoversion (idFile, idMedia, media_type, itemType, idType) VALUES (%s, %s, %s, 1, %s)",
-                (id_file, id_media, media_type, target_id)
-            )
-        adapter.commit()
+        try:
+            if is_new_type:
+                adapter.execute(
+                    "INSERT INTO videoversiontype (id, name, owner, itemType) VALUES (%s, %s, 2, 1)",
+                    (target_id, norm_target)
+                )
+            if in_videoversion:
+                adapter.execute(
+                    "UPDATE videoversion SET idType = %s WHERE idFile = %s AND media_type = %s",
+                    (target_id, id_file, media_type)
+                )
+            else:
+                adapter.execute(
+                    "INSERT INTO videoversion (idFile, idMedia, media_type, itemType, idType) VALUES (%s, %s, %s, 1, %s)",
+                    (id_file, id_media, media_type, target_id)
+                )
+            adapter.commit()
+        except Exception:
+            adapter.rollback()
+            raise
+
+        if is_new_type:
+            max_type_id = target_id
+            type_dict[norm_target.lower()] = target_id
 
         show_notification("Metadata Updatarr", u"Updated to '{}'".format(norm_target))
         if HAS_XBMC:
@@ -355,36 +392,71 @@ def _handle_revert_and_lock(adapter, settings, audit_mgr, lock_mgr, media_type, 
     target_table = entry["target_table"]
     id_col = entry["id_col"]
     mgr = BackupManager(adapter, retention=settings.backup_retention)
-    mgr.create_backup(extra_tables=[target_table])
+    mgr.create_backup(
+        extra_tables=[target_table],
+        row_scopes=[{"table": target_table, "col": id_col, "ids": [int(id_media)]}]
+    )
 
-    if idx == 0:
-        set_clauses = ["{} = %s".format(c) for c in cols]
-        params = [fields[c].get("old", "") for c in cols] + [id_media]
-        adapter.execute(
-            "UPDATE {} SET {} WHERE {} = %s".format(target_table, ", ".join(set_clauses), id_col),
-            tuple(params)
-        )
-        adapter.commit()
-        lock_fields_to_add = [fields[c].get("friendly", c) for c in cols]
-        lock_mgr.lock_fields(media_type, id_media, lock_fields_to_add)
-        for c in cols:
-            audit_mgr.remove_reverted_field(media_type, id_media, c)
-        show_notification("Metadata Updatarr", "Reverted & locked {} field(s)".format(len(cols)))
-    else:
-        chosen_col = cols[idx - 1]
-        info = fields[chosen_col]
-        fname = info.get("friendly", chosen_col)
-        adapter.execute(
-            "UPDATE {} SET {} = %s WHERE {} = %s".format(target_table, chosen_col, id_col),
-            (info.get("old", ""), id_media)
-        )
-        adapter.commit()
-        lock_mgr.lock_fields(media_type, id_media, [fname])
-        audit_mgr.remove_reverted_field(media_type, id_media, chosen_col)
-        show_notification("Metadata Updatarr", "Reverted & locked '{}'".format(fname))
+    try:
+        if idx == 0:
+            set_clauses = ["{} = %s".format(c) for c in cols]
+            params = [_coerce_revert_value(target_table, c, fields[c].get("old", "")) for c in cols] + [id_media]
+            adapter.execute(
+                "UPDATE {} SET {} WHERE {} = %s".format(target_table, ", ".join(set_clauses), id_col),
+                tuple(params)
+            )
+            adapter.commit()
+            lock_fields_to_add = [fields[c].get("friendly", c) for c in cols]
+            lock_mgr.lock_fields(media_type, id_media, lock_fields_to_add)
+            for c in cols:
+                audit_mgr.remove_reverted_field(media_type, id_media, c)
+            show_notification("Metadata Updatarr", "Reverted & locked {} field(s)".format(len(cols)))
+        else:
+            chosen_col = cols[idx - 1]
+            info = fields[chosen_col]
+            fname = info.get("friendly", chosen_col)
+            reverted_val = _coerce_revert_value(target_table, chosen_col, info.get("old", ""))
+            adapter.execute(
+                "UPDATE {} SET {} = %s WHERE {} = %s".format(target_table, chosen_col, id_col),
+                (reverted_val, id_media)
+            )
+            adapter.commit()
+            lock_mgr.lock_fields(media_type, id_media, [fname])
+            audit_mgr.remove_reverted_field(media_type, id_media, chosen_col)
+            show_notification("Metadata Updatarr", "Reverted & locked '{}'".format(fname))
+    except Exception:
+        adapter.rollback()
+        raise
 
     if HAS_XBMC:
         xbmc.executebuiltin("Container.Refresh")
+
+
+def _handle_export_nfo(adapter, media_type, id_media, title):
+    mode = show_select_dialog(
+        "Export Metadata to Sidecar .nfo: {}".format(title),
+        [
+            "Fill Missing Tags in .nfo Only (Preserves Existing Tags)",
+            "Overwrite Metadata Tags in .nfo from Kodi DB (Preserves Custom Tags)",
+            "Cancel",
+        ]
+    )
+    if mode not in (0, 1):
+        return
+    overwrite = (mode == 1)
+    res = export_item_nfo(adapter, media_type, id_media, overwrite_existing_tags=overwrite, dry_run=False)
+    if res["status"] == "written":
+        show_ok_dialog(
+            "Sidecar .nfo Updated",
+            u"Updated: {}\n\nFields written: {}".format(res["path"], ", ".join(res["fields_written"]))
+        )
+        show_notification("Metadata Updatarr", "Exported metadata to .nfo")
+    elif res["status"] == "unchanged":
+        show_ok_dialog("Sidecar .nfo Up to Date", u"No new fields needed to be written to:\n{}".format(res["path"]))
+    elif res["status"] == "error":
+        show_ok_dialog("Export Failed", u"Could not write {}:\n{}".format(res["path"], res["error"]))
+    else:
+        show_ok_dialog("Export Skipped", "No writable file path was found for this item.")
 
 
 def _handle_lock_menu(lock_mgr, media_type, id_media, title):
@@ -492,6 +564,8 @@ def run_context_update():
         if audit_entry and audit_entry.get("fields"):
             actions.append(("revert", "Revert & Lock Updated Field..."))
         actions.append(("lock", "Keep / Lock Item Fields{}".format(lock_badge)))
+        if media_type in ("movie", "tvshow", "episode"):
+            actions.append(("export_nfo", "Export / Sync Metadata to Sidecar .nfo"))
 
         choice = show_select_dialog("Metadata Updatarr: {}".format(title), [lbl for _, lbl in actions])
         if choice < 0 or choice >= len(actions):
@@ -510,6 +584,8 @@ def run_context_update():
             _handle_revert_and_lock(adapter, settings, audit_mgr, lock_mgr, media_type, id_media, title)
         elif act_key == "lock":
             _handle_lock_menu(lock_mgr, media_type, id_media, title)
+        elif act_key == "export_nfo":
+            _handle_export_nfo(adapter, media_type, id_media, title)
 
     except Exception as e:
         log("Context menu update error: {}".format(e), "error")

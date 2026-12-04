@@ -11,6 +11,11 @@ try:
 except ImportError:
     from lib import pymysql
 
+DEFAULT_CONNECT_TIMEOUT = 10
+DEFAULT_READ_TIMEOUT = 30
+DEFAULT_WRITE_TIMEOUT = 30
+DEFAULT_CHARSET = "utf8mb4"
+
 
 class BaseDatabaseAdapter:
     def connect(self):
@@ -127,9 +132,26 @@ def _get_kodi_max_video_schema():
         return None
 
 
-def list_mysql_video_databases(host, port, user, password, base_name=None):
+def list_mysql_video_databases(
+    host,
+    port,
+    user,
+    password,
+    base_name=None,
+    connect_timeout=DEFAULT_CONNECT_TIMEOUT,
+    read_timeout=DEFAULT_READ_TIMEOUT,
+    charset=DEFAULT_CHARSET
+):
     """List video databases on the MySQL/MariaDB server, sorted newest schema first."""
-    temp_conn = pymysql.connect(host=host, port=int(port or 3306), user=user, password=password)
+    temp_conn = pymysql.connect(
+        host=host,
+        port=int(port or 3306),
+        user=user,
+        password=password,
+        connect_timeout=connect_timeout,
+        read_timeout=read_timeout,
+        charset=charset
+    )
     try:
         cursor = temp_conn.cursor()
         cursor.execute("SHOW DATABASES;")
@@ -159,12 +181,27 @@ def list_mysql_video_databases(host, port, user, password, base_name=None):
 
 
 class MySQLAdapter(BaseDatabaseAdapter):
-    def __init__(self, host, port, user, password, db_name):
+    def __init__(
+        self,
+        host,
+        port,
+        user,
+        password,
+        db_name,
+        connect_timeout=DEFAULT_CONNECT_TIMEOUT,
+        read_timeout=DEFAULT_READ_TIMEOUT,
+        write_timeout=DEFAULT_WRITE_TIMEOUT,
+        charset=DEFAULT_CHARSET
+    ):
         self.host = host
         self.port = int(port) if port else 3306
         self.user = user
         self.password = password
         self.db_name = db_name
+        self.connect_timeout = connect_timeout
+        self.read_timeout = read_timeout
+        self.write_timeout = write_timeout
+        self.charset = charset or DEFAULT_CHARSET
         self.resolved_db_name = None
         self.conn = None
 
@@ -180,7 +217,11 @@ class MySQLAdapter(BaseDatabaseAdapter):
             host=self.host,
             port=self.port,
             user=self.user,
-            password=self.password
+            password=self.password,
+            connect_timeout=self.connect_timeout,
+            read_timeout=self.read_timeout,
+            write_timeout=self.write_timeout,
+            charset=self.charset
         )
         try:
             cursor = temp_conn.cursor()
@@ -235,7 +276,11 @@ class MySQLAdapter(BaseDatabaseAdapter):
             password=self.password,
             database=self.resolved_db_name,
             cursorclass=pymysql.cursors.DictCursor,
-            autocommit=False
+            autocommit=False,
+            connect_timeout=self.connect_timeout,
+            read_timeout=self.read_timeout,
+            write_timeout=self.write_timeout,
+            charset=self.charset
         )
         return self
 

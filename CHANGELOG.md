@@ -7,6 +7,39 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [0.5.0] - 2026-12-04
+
+### Added
+- **Zero-Extra-API-Cost Metadata & Artwork Enrichment (`lib/tmdbhelper_client.py`, `lib/fanart_client.py`, `lib/metadata_updater.py`):**
+  - **Automatic `imdb` & `tvdb` UniqueID Backfill:** Appends `external_ids` to existing TMDB movie/TV calls (zero extra requests), persists missing `imdb` and `tvdb` IDs into Kodi's `uniqueid` table, and immediately unlocks Fanart.tv for TV shows (`tvdb_id`) and OMDb for movies (`imdb_id`) in the same pass.
+  - **Episode Guest-Star Cast (`actor_link`):** Wires already-extracted `.nfo` / TMDB episode guest stars into `actor` / `actor_link` (toggleable via `update_episode_guest_cast`), without putting guest-star-less episodes into retry backoff.
+  - **Extended Fanart.tv Artwork Types:** Optional `update_extended_artwork` toggle backfills `clearart`, `banner`, `landscape`, `discart`, `characterart`, and season `banner`/`landscape` directly from the same cached Fanart.tv response (zero extra API calls) and `.nfo` `<thumb aspect="...">` tags.
+- **Additional Kodi Metadata Fields (`lib/metadata_updater.py`, `lib/tmdbhelper_client.py`, `resources/settings.xml`):**
+  - Fills missing TV Show **Status** (`tvshow.c15`, e.g. `Returning Series` / `Ended`), **First Aired Date** (`tvshow.c05`), Movie **Premiered Date** (`movie.premiered`), and **Original Title** (`movie.c16`) via `update_missing_tv_status_and_dates`.
+  - Added opt-in `update_missing_tags` setting to import `.nfo` `<tag>` entries and TMDB `keywords` (piggybacked on existing `append_to_response`) into Kodi's `tag` and `tag_link` tables.
+- **Broken Local/SMB Artwork Detection & Audit Trail (`lib/artwork_health.py`, `main.py`):**
+  - Expanded **Artwork: Scan & Repair Broken (404 / Missing) Links** with a mode picker (**Remote HTTP/HTTPS Only**, **Local / SMB Files Only**, or **Both**), including an offline-NAS/unmounted-drive parent-folder safety guard so unreachable shares never cause false positives.
+  - All repaired or removed artwork links are now recorded in `AuditManager` (`metadata_audit.json`).
+- **Centralized Locks/Audit Manager, Scan Cache Reset & Retry-Queue Dashboard Stats (`lib/audit_manager.py`, `lib/diagnostics.py`, `lib/metadata_updater.py`, `lib/version_updater.py`, `main.py`):**
+  - Added **Manage Locked Items & Audit History** (`--locks` / `action=locks`) to inspect, unlock individually, or bulk-unlock locked items and browse/clear recent audit history from the main menu.
+  - Added **Reset Incremental Scan & Retry Cache** (`--reset-cache` / `action=resetcache`) with selective reset for the Metadata Retry Backoff queue, Metadata cache, Video Versions cache, or all caches.
+  - **Library Health & Quota Dashboard** now displays active retry-backoff queue breakdown (`24h` / `7d` / `30d` and items due now) alongside missing TV status and movie premiered counts.
+- **Optional Sidecar `.nfo` Export / Write-Back (`lib/nfo_exporter.py`, `context.py`, `main.py`, `lib/kodi_compat.py`):**
+  - Added **Metadata: Export Enriched Metadata to .nfo Files** (`--export-nfo` / `action=exportnfo`) with Dry Run preview and single-item context menu action **Export / Sync Metadata to Sidecar .nfo**.
+  - Safely updates XML tags in-place over local paths or SMB/NFS VFS (`xbmcvfs`) without wiping custom user tags (`<playcount>`, `<watched>`, `<dateadded>`, `<edition>`, `<videoassettitle>`, `<fileinfo>`).
+- **Full Multi-Schema MariaDB Sync Across Maintenance Tools (`main.py`, `lib/artwork_health.py`):**
+  - Extended `sync_all_mysql_schemas` coverage to **Auto-Select Preferred Defaults**, **Group Duplicates & Clean Orphans**, **Normalize Labels in DB**, and **Scan & Repair Broken Artwork** (replaying verified URL fixes on secondary schemas without redundant network probes).
+
+### Fixed
+- **Row-Scoped Database Preloads (`lib/metadata_updater.py`):** Replaced unscoped full-table preloads of `art`, `actor_link`, `director_link`, `writer_link`, `genre_link`, `studio_link`, `country_link`, `tag_link`, and `uniqueid` in `apply_metadata_changes()` with chunked `WHERE media_type = %s AND media_id IN (...)` queries, and scoped `_preload_art_map()` to only the active scan media types.
+- **Context Menu Backup Ordering, Row Scoping & Strict-Mode Revert (`context.py`):**
+  - `_handle_update_version_tags()` now takes a fast row-scoped differential backup *before* inserting new `videoversiontype` rows (preventing MariaDB implicit DDL commits) and rolls back cleanly on error.
+  - `_handle_revert_and_lock()` now uses row-scoped backups instead of cloning entire 97k-row tables and coerces empty reverted integer columns (such as `movie.idSet`) to `0` for MariaDB strict-mode safety.
+- **MariaDB Timeouts & `utf8mb4` Charset (`lib/db_adapter.py`):** Added `connect_timeout=10`, `read_timeout=30`, `write_timeout=30`, and `charset="utf8mb4"` across all `pymysql.connect()` calls to prevent startup hangs on sleeping NAS hosts and handle 4-byte Unicode characters safely.
+- **Sub-Second Collision Safety for Backups & Run Logs (`lib/backup_manager.py`, `lib/run_logger.py`):** Added millisecond timestamps and collision suffixes (`_01`, `_02`, ...) so rapid back-to-back backups (e.g., **Group Duplicates -> Scan All**) and run logs never overwrite each other while keeping legacy backup listing/pruning compatible.
+
+---
+
 ## [0.4.0] - 2026-11-29
 
 ### Added

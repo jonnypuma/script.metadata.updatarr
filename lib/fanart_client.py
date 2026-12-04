@@ -85,20 +85,31 @@ class FanartTVClient:
             self._cache[cache_key] = result
         return result
 
+    def _pick_best_season_url(self, items, season_num):
+        if not items or not isinstance(items, list):
+            return ""
+        target = str(int(season_num))
+        scoped = [it for it in items if str(it.get("season", "")).strip() == target]
+        return self._pick_best_url(scoped)
+
     def get_movie_art(self, tmdb_or_imdb_id):
         data = self._fetch("movies", tmdb_or_imdb_id)
         if not isinstance(data, dict):
             return {}
         art = {}
-        logo = self._pick_best_url(data.get("hdmovielogo") or data.get("movielogo"))
-        poster = self._pick_best_url(data.get("movieposter"))
-        fanart = self._pick_best_url(data.get("moviebackground"))
-        if logo:
-            art["clearlogo"] = logo
-        if poster:
-            art["poster"] = poster
-        if fanart:
-            art["fanart"] = fanart
+        mapping = [
+            ("clearlogo", data.get("hdmovielogo") or data.get("movielogo")),
+            ("poster", data.get("movieposter")),
+            ("fanart", data.get("moviebackground")),
+            ("clearart", data.get("hdmovieclearart") or data.get("movieart")),
+            ("banner", data.get("moviebanner")),
+            ("landscape", data.get("moviethumb")),
+            ("discart", data.get("moviedisc")),
+        ]
+        for art_key, items in mapping:
+            url = self._pick_best_url(items)
+            if url:
+                art[art_key] = url
         return art
 
     def get_tvshow_art(self, tvdb_id):
@@ -106,13 +117,36 @@ class FanartTVClient:
         if not isinstance(data, dict):
             return {}
         art = {}
-        logo = self._pick_best_url(data.get("hdtvlogo") or data.get("clearlogo"))
-        poster = self._pick_best_url(data.get("tvposter"))
-        fanart = self._pick_best_url(data.get("showbackground"))
-        if logo:
-            art["clearlogo"] = logo
-        if poster:
-            art["poster"] = poster
-        if fanart:
-            art["fanart"] = fanart
+        mapping = [
+            ("clearlogo", data.get("hdtvlogo") or data.get("clearlogo")),
+            ("poster", data.get("tvposter")),
+            ("fanart", data.get("showbackground")),
+            ("clearart", data.get("hdclearart") or data.get("clearart")),
+            ("banner", data.get("tvbanner")),
+            ("landscape", data.get("tvthumb")),
+            ("characterart", data.get("characterart")),
+        ]
+        for art_key, items in mapping:
+            url = self._pick_best_url(items)
+            if url:
+                art[art_key] = url
+        return art
+
+    def get_season_art(self, tvdb_id, season_num):
+        """Extract season-level artwork from the cached TV payload (zero extra API calls)."""
+        if not tvdb_id or season_num is None:
+            return {}
+        data = self._fetch("tv", tvdb_id)
+        if not isinstance(data, dict):
+            return {}
+        art = {}
+        mapping = [
+            ("poster", data.get("seasonposter")),
+            ("banner", data.get("seasonbanner")),
+            ("landscape", data.get("seasonthumb")),
+        ]
+        for art_key, items in mapping:
+            url = self._pick_best_season_url(items, season_num)
+            if url:
+                art[art_key] = url
         return art

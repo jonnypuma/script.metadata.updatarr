@@ -367,3 +367,19 @@ msgstr ""
 msgctxt "#32114"
 msgid "Sync updates across all Kodi schemas on MariaDB server"
 msgstr ""
+
+msgctxt "#32115"
+msgid "Fill missing episode guest-star cast"
+msgstr ""
+
+msgctxt "#32116"
+msgid "Fill missing TV show status, first aired & movie release/original title"
+msgstr ""
+
+msgctxt "#32117"
+msgid "Import TMDB keywords / NFO tags into Kodi Tags"
+msgstr ""
+
+msgctxt "#32118"
+msgid "Also backfill extended artwork (clearart, banner, landscape, discart)"
+msgstr ""

@@ -11,6 +11,7 @@ from lib.fanart_client import FanartTVClient, FANART_SAFE_RPS
 from lib.path_filter import get_exclusion_tokens
 from lib.audit_manager import FieldLockManager, AuditManager
 from lib.duplicate_grouper import find_orphaned_videoversions
+from lib.metadata_updater import get_metadata_scan_cache_stats
 from service import load_service_state
 
 
@@ -112,8 +113,12 @@ def build_diagnostics_report(adapter, settings):
             _scalar(adapter, "SELECT COUNT(*) AS c FROM movie m LEFT JOIN (SELECT DISTINCT media_id FROM art WHERE media_type='movie' AND type='clearlogo' AND url != '') a ON m.idMovie = a.media_id WHERE a.media_id IS NULL")
             if "art" in tables else 0
         )
-        lines.append("  Movies missing -> Plot: {}, Tagline: {}, Age Rating: {}, Crew: {}".format(
-            miss_m_plot, miss_m_tag, miss_m_mpaa, miss_m_crew
+        miss_m_prem = (
+            _scalar(adapter, "SELECT COUNT(*) AS c FROM movie WHERE premiered IS NULL OR TRIM(premiered) = ''")
+            if "premiered" in mcols else 0
+        )
+        lines.append("  Movies missing -> Plot: {}, Tagline: {}, Age Rating: {}, Crew: {}, Premiered: {}".format(
+            miss_m_plot, miss_m_tag, miss_m_mpaa, miss_m_crew, miss_m_prem
         ))
         lines.append("  Movies missing -> Trailer: {}, Country: {}, Clearlogo: {}, StreamDetails: {}, Unassigned to Set: {}".format(
             miss_m_trl, miss_m_cnt, miss_m_logo, miss_m_sd, miss_m_set
@@ -134,9 +139,20 @@ def build_diagnostics_report(adapter, settings):
             lines.append("  Movie Sets missing -> Overview: {}".format(miss_s_ov))
 
     if "tvshow" in tables:
+        tvcols = _table_cols(adapter, "tvshow")
         miss_tv_plot = _scalar(adapter, "SELECT COUNT(*) AS c FROM tvshow WHERE c01 IS NULL OR TRIM(c01) = ''")
         miss_tv_mpaa = _scalar(adapter, "SELECT COUNT(*) AS c FROM tvshow WHERE c13 IS NULL OR TRIM(c13) = ''")
-        lines.append("  TV Shows missing -> Plot: {}, Age Rating: {}".format(miss_tv_plot, miss_tv_mpaa))
+        miss_tv_status = (
+            _scalar(adapter, "SELECT COUNT(*) AS c FROM tvshow WHERE c15 IS NULL OR TRIM(c15) = ''")
+            if "c15" in tvcols else 0
+        )
+        miss_tv_prem = (
+            _scalar(adapter, "SELECT COUNT(*) AS c FROM tvshow WHERE c05 IS NULL OR TRIM(c05) = ''")
+            if "c05" in tvcols else 0
+        )
+        lines.append("  TV Shows missing -> Plot: {}, Age Rating: {}, Status: {}, Premiered: {}".format(
+            miss_tv_plot, miss_tv_mpaa, miss_tv_status, miss_tv_prem
+        ))
 
     if "seasons" in tables:
         miss_sea_plot = _scalar(adapter, "SELECT COUNT(*) AS c FROM seasons WHERE season >= 1 AND (plot IS NULL OR TRIM(plot) = '')")
@@ -205,6 +221,17 @@ def build_diagnostics_report(adapter, settings):
     audited_cnt = len((audit_mgr._data.get(db_label) or {}))
     excl = get_exclusion_tokens(settings)
     lines.append("  Locked items: {} | Audited items with history: {}".format(locked_cnt, audited_cnt))
+    cache_stats = get_metadata_scan_cache_stats(db_label)
+    lines.append(
+        "  Metadata scan cache: {} completed | {} in retry backoff ({} due now; 24h: {}, 7d: {}, 30d: {})".format(
+            cache_stats["completed"],
+            cache_stats["retry_queue"],
+            cache_stats["due_now"],
+            cache_stats["backoff_24h"],
+            cache_stats["backoff_7d"],
+            cache_stats["backoff_30d"],
+        )
+    )
     lines.append("  Excluded path filters ({}): {}".format(len(excl), "; ".join(excl) if excl else "None"))
 
     svc_state = load_service_state()

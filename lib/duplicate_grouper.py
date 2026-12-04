@@ -403,23 +403,37 @@ def find_orphaned_videoversions(adapter):
     if "videoversion" not in tables:
         return []
 
+    has_vt = "videoversiontype" in tables
+    has_files = "files" in tables
+    has_movie = "movie" in tables
+    has_episode = "episode" in tables
+
     sql = """
     SELECT
         v.idFile,
         v.idMedia,
         v.media_type,
         v.idType,
-        vt.name AS type_name,
-        f.idFile AS existing_file_id,
-        m.idMovie AS existing_movie_id,
-        e.idEpisode AS existing_episode_id
+        {vt_col},
+        {file_col},
+        {movie_col},
+        {ep_col}
     FROM videoversion v
-    LEFT JOIN videoversiontype vt ON v.idType = vt.id
-    LEFT JOIN files f ON v.idFile = f.idFile
-    LEFT JOIN movie m ON v.media_type = 'movie' AND v.idMedia = m.idMovie
-    LEFT JOIN episode e ON v.media_type = 'episode' AND v.idMedia = e.idEpisode
+    {vt_join}
+    {file_join}
+    {movie_join}
+    {ep_join}
     ORDER BY v.media_type ASC, v.idMedia ASC, v.idFile ASC
-    """
+    """.format(
+        vt_col="vt.name AS type_name" if has_vt else "NULL AS type_name",
+        file_col="f.idFile AS existing_file_id" if has_files else "v.idFile AS existing_file_id",
+        movie_col="m.idMovie AS existing_movie_id" if has_movie else "v.idMedia AS existing_movie_id",
+        ep_col="e.idEpisode AS existing_episode_id" if has_episode else "v.idMedia AS existing_episode_id",
+        vt_join="LEFT JOIN videoversiontype vt ON v.idType = vt.id" if has_vt else "",
+        file_join="LEFT JOIN files f ON v.idFile = f.idFile" if has_files else "",
+        movie_join="LEFT JOIN movie m ON v.media_type = 'movie' AND v.idMedia = m.idMovie" if has_movie else "",
+        ep_join="LEFT JOIN episode e ON v.media_type = 'episode' AND v.idMedia = e.idEpisode" if has_episode else "",
+    )
     rows = adapter.query(sql)
     orphans = []
     for r in rows:

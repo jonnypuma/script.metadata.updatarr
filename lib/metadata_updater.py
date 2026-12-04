@@ -46,6 +46,114 @@ from lib.path_filter import get_exclusion_tokens, is_path_excluded
 from lib.audit_manager import FieldLockManager, AuditManager
 
 
+def get_metadata_scan_state_path():
+    addon_data = translate_path("special://profile/addon_data/script.metadata.updatarr/")
+    return os.path.join(addon_data, "metadata_scan_state.json")
+
+
+def _retry_backoff_seconds_for(attempts):
+    att = max(1, int(attempts or 1))
+    if att <= 1:
+        return 86400
+    if att == 2:
+        return 7 * 86400
+    return 30 * 86400
+
+
+def get_metadata_scan_cache_stats(db_key, now_ts=None):
+    """Return summary counters for `metadata_scan_state.json` (completed vs retry-backoff queue)."""
+    if now_ts is None:
+        now_ts = int(time.time())
+    stats = {
+        "total_tracked": 0,
+        "completed": 0,
+        "retry_queue": 0,
+        "due_now": 0,
+        "backoff_24h": 0,
+        "backoff_7d": 0,
+        "backoff_30d": 0,
+    }
+    path = get_metadata_scan_state_path()
+    if not os.path.exists(path):
+        return stats
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        raw = data.get(db_key) if isinstance(data, dict) else None
+        if isinstance(raw, list):
+            stats["total_tracked"] = len(raw)
+            stats["completed"] = len(raw)
+            return stats
+        if not isinstance(raw, dict):
+            return stats
+        for _k, entry in raw.items():
+            stats["total_tracked"] += 1
+            if isinstance(entry, dict) and entry.get("unresolved"):
+                stats["retry_queue"] += 1
+                att = max(1, int(entry.get("attempts") or 1))
+                if att <= 1:
+                    stats["backoff_24h"] += 1
+                elif att == 2:
+                    stats["backoff_7d"] += 1
+                else:
+                    stats["backoff_30d"] += 1
+                elapsed = max(0, int(now_ts) - int(entry.get("ts") or 0))
+                if elapsed >= _retry_backoff_seconds_for(att):
+                    stats["due_now"] += 1
+            else:
+                stats["completed"] += 1
+    except Exception:
+        pass
+    return stats
+
+
+def reset_metadata_scan_cache(db_key=None, retry_queue_only=False):
+    """
+    Reset cached metadata scan state in `metadata_scan_state.json`.
+    - `retry_queue_only=True`: clears only unresolved items waiting in exponential retry backoff.
+    - `retry_queue_only=False`: clears all tracked metadata scan state for `db_key` (or all DBs).
+    Returns the number of cleared entries.
+    """
+    path = get_metadata_scan_state_path()
+    if not os.path.exists(path):
+        return 0
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        if not isinstance(data, dict):
+            return 0
+    except Exception:
+        return 0
+
+    cleared = 0
+    target_keys = [db_key] if db_key else list(data.keys())
+    for k in target_keys:
+        raw = data.get(k)
+        if raw is None:
+            continue
+        if retry_queue_only:
+            if isinstance(raw, dict):
+                kept = {}
+                for ik, entry in raw.items():
+                    if isinstance(entry, dict) and entry.get("unresolved"):
+                        cleared += 1
+                    else:
+                        kept[ik] = entry
+                data[k] = kept
+        else:
+            if isinstance(raw, (dict, list)):
+                cleared += len(raw)
+            data.pop(k, None)
+
+    try:
+        make_dirs(os.path.dirname(path))
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(data, f)
+    except Exception as e:
+        log("Could not update metadata_scan_state.json: {}".format(e), "warning")
+    return cleared
+
+
 class MetadataChange:
     def __init__(
         self,
@@ -58,6 +166,7 @@ class MetadataChange:
         genres=None,
         studios=None,
         countries=None,
+        tags=None,
         cast=None,
         directors=None,
         writers=None,
@@ -79,6 +188,7 @@ class MetadataChange:
         self.genres = genres or []
         self.studios = studios or []
         self.countries = countries or []
+        self.tags = tags or []
         self.cast = cast or []            # list of {"name", "role", "order", "thumb"}
         self.directors = directors or []  # list of {"name", "thumb"}
         self.writers = writers or []      # list of {"name", "thumb"}
@@ -102,7 +212,7 @@ class MetadataChange:
 
     def has_effective_changes(self):
         return bool(
-            self.fields or self.genres or self.studios or self.countries
+            self.fields or self.genres or self.studios or self.countries or self.tags
             or self.cast or self.directors or self.writers or self.art
             or self.streams or self.uniqueids or self.assign_set
         )
@@ -111,11 +221,15 @@ class MetadataChange:
         if self.target_table == "movie":
             return {
                 "c01": "plot", "c03": "tagline", "c06": "writers", "c11": "runtime",
-                "c12": "mpaa", "c14": "genres", "c15": "directors", "c18": "studios",
-                "c19": "trailer", "c21": "countries", "idSet": "set"
+                "c12": "mpaa", "c14": "genres", "c15": "directors", "c16": "originaltitle",
+                "c18": "studios", "c19": "trailer", "c21": "countries",
+                "premiered": "premiered", "idSet": "set"
             }.get(col, col)
         if self.target_table == "tvshow":
-            return {"c01": "plot", "c08": "genres", "c13": "mpaa", "c14": "studios"}.get(col, col)
+            return {
+                "c01": "plot", "c05": "premiered", "c08": "genres",
+                "c13": "mpaa", "c14": "studios", "c15": "status"
+            }.get(col, col)
         if self.target_table == "episode":
             return {"c00": "title", "c01": "plot", "c04": "writers", "c09": "runtime", "c10": "directors"}.get(col, col)
         if self.target_table == "sets":
@@ -140,6 +254,8 @@ class MetadataChange:
             parts.append(u"studios: '{}'".format(" / ".join(self.studios)))
         if self.countries and "c21" not in self.fields:
             parts.append(u"countries: '{}'".format(" / ".join(self.countries)))
+        if self.tags:
+            parts.append(u"tags({}): {}".format(len(self.tags), ", ".join(self.tags[:4])))
         if self.directors and "c15" not in self.fields and "c10" not in self.fields:
             parts.append(u"directors: '{}'".format(", ".join(d["name"] for d in self.directors[:3])))
         if self.writers and "c06" not in self.fields and "c04" not in self.fields:
@@ -207,17 +323,21 @@ def _safe_float(val, default=0.0):
 
 
 def _parse_nfo_fields(xml_content):
-    """Extract metadata, crew, countries, trailer, set info, artwork, streamdetails, and seasons from NFO XML."""
+    """Extract metadata, crew, countries, tags, status/dates, trailer, set info, artwork, streamdetails, and seasons from NFO XML."""
     result = {
         "plot": "",
         "tagline": "",
         "title": "",
+        "original_title": "",
+        "premiered": "",
+        "status": "",
         "mpaa": "",
         "runtime_sec": "",
         "trailer": "",
         "genres": [],
         "studios": [],
         "countries": [],
+        "tags": [],
         "cast": [],
         "directors": [],
         "writers": [],
@@ -236,6 +356,9 @@ def _parse_nfo_fields(xml_content):
         result["plot"] = _clean_text(root.findtext("plot") or root.findtext("overview") or root.findtext("outline"))
         result["tagline"] = _clean_text(root.findtext("tagline"))
         result["title"] = _clean_text(root.findtext("title"))
+        result["original_title"] = _clean_text(root.findtext("originaltitle"))
+        result["premiered"] = _clean_text(root.findtext("premiered") or root.findtext("aired"))
+        result["status"] = _clean_text(root.findtext("status"))
         result["mpaa"] = _clean_text(root.findtext("mpaa"))
         result["trailer"] = _normalize_trailer_url(root.findtext("trailer"))
 
@@ -265,6 +388,14 @@ def _parse_nfo_fields(xml_content):
                     cp = _clean_text(part)
                     if cp and cp not in result["countries"]:
                         result["countries"].append(cp)
+
+        seen_tags = set()
+        for tg in root.findall("tag"):
+            if tg.text:
+                tp = _clean_text(tg.text)
+                if tp and tp.lower() not in seen_tags:
+                    seen_tags.add(tp.lower())
+                    result["tags"].append(tp)
 
         seen_dir = set()
         for d in root.findall("director"):
@@ -303,10 +434,9 @@ def _parse_nfo_fields(xml_content):
                     result["art"]["thumb"] = url
             elif aspect in ("poster", "") and "poster" not in result["art"]:
                 result["art"]["poster"] = url
-            elif aspect == "clearlogo" and "clearlogo" not in result["art"]:
-                result["art"]["clearlogo"] = url
-            elif aspect == "fanart" and "fanart" not in result["art"]:
-                result["art"]["fanart"] = url
+            elif aspect in ("clearlogo", "fanart", "clearart", "banner", "landscape", "discart", "characterart"):
+                if aspect not in result["art"]:
+                    result["art"][aspect] = url
 
         fanart_el = root.find("fanart")
         if fanart_el is not None and "fanart" not in result["art"]:
@@ -513,13 +643,42 @@ class MetadataUpdater:
     def _get_table_set(self):
         return set(self.adapter.get_tables())
 
-    def _preload_art_map(self, tables):
+    def _desired_art_types(self, media_type):
+        ext = bool(getattr(self.settings, "update_extended_artwork", False))
+        if media_type == "movie":
+            return (
+                ("poster", "fanart", "clearlogo", "clearart", "banner", "landscape", "discart")
+                if ext else ("poster", "fanart", "clearlogo")
+            )
+        if media_type == "tvshow":
+            return (
+                ("poster", "fanart", "clearlogo", "clearart", "banner", "landscape", "characterart")
+                if ext else ("poster", "fanart", "clearlogo")
+            )
+        if media_type == "season":
+            return ("poster", "banner", "landscape") if ext else ("poster",)
+        if media_type == "set":
+            return ("poster", "fanart", "clearlogo")
+        if media_type == "episode":
+            return ("thumb",)
+        return ()
+
+    def _preload_art_map(self, tables, media_types=None):
         self._has_art_table = "art" in tables
         self._existing_art_map = {}
         if not self._has_art_table or not getattr(self.settings, "update_missing_artwork", True):
             return
         try:
-            for r in self.adapter.query("SELECT media_id, media_type, type, url FROM art"):
+            scoped_types = sorted({str(mt).strip().lower() for mt in (media_types or []) if mt})
+            if scoped_types:
+                ph = ",".join(["%s"] * len(scoped_types))
+                rows = self.adapter.query(
+                    "SELECT media_id, media_type, type, url FROM art WHERE media_type IN ({})".format(ph),
+                    tuple(scoped_types)
+                )
+            else:
+                rows = self.adapter.query("SELECT media_id, media_type, type, url FROM art")
+            for r in rows:
                 mtype = (r.get("media_type") or "").strip().lower()
                 mid = _safe_int(r.get("media_id"), 0)
                 atype = (r.get("type") or "").strip().lower()
@@ -535,8 +694,14 @@ class MetadataUpdater:
         art_cond = ""
         art_join = ""
         if "art" in tables and getattr(self.settings, "update_missing_artwork", True):
-            art_join = "LEFT JOIN (SELECT DISTINCT media_id FROM art WHERE media_type = 'season' AND type = 'poster' AND url != '') sa ON s.idSeason = sa.media_id"
-            art_cond = " OR sa.media_id IS NULL"
+            desired_sea_art = self._desired_art_types("season")
+            art_in = ",".join("'{}'".format(a) for a in desired_sea_art)
+            art_join = (
+                "LEFT JOIN (SELECT media_id, COUNT(DISTINCT type) AS art_cnt FROM art "
+                "WHERE media_type = 'season' AND type IN ({}) AND url != '' GROUP BY media_id) sa "
+                "ON s.idSeason = sa.media_id"
+            ).format(art_in)
+            art_cond = " OR COALESCE(sa.art_cnt, 0) < {}".format(len(desired_sea_art))
 
         where_parts = ["s.season >= %s"]
         params = [min_season]
@@ -552,16 +717,17 @@ class MetadataUpdater:
         sql = """
         SELECT
             s.idSeason, s.idShow, s.season, s.name AS cur_name, s.plot AS cur_plot,
-            t.c00 AS show_title, u.value AS tmdb_id, ui.value AS imdb_id, MIN(p.strPath) AS show_path
+            t.c00 AS show_title, u.value AS tmdb_id, ui.value AS imdb_id, utv.value AS tvdb_id, MIN(p.strPath) AS show_path
         FROM seasons s
         JOIN tvshow t ON s.idShow = t.idShow
         LEFT JOIN uniqueid u ON u.media_id = t.idShow AND u.media_type = 'tvshow' AND u.type = 'tmdb'
         LEFT JOIN uniqueid ui ON ui.media_id = t.idShow AND ui.media_type = 'tvshow' AND ui.type = 'imdb'
+        LEFT JOIN uniqueid utv ON utv.media_id = t.idShow AND utv.media_type = 'tvshow' AND utv.type = 'tvdb'
         LEFT JOIN tvshowlinkpath tlp ON tlp.idShow = t.idShow
         LEFT JOIN path p ON tlp.idPath = p.idPath
         {art_join}
         WHERE {where_sql}
-        GROUP BY s.idSeason, s.idShow, s.season, s.name, s.plot, t.c00, u.value, ui.value
+        GROUP BY s.idSeason, s.idShow, s.season, s.name, s.plot, t.c00, u.value, ui.value, utv.value
         ORDER BY t.c00 ASC, s.season ASC
         """.format(art_join=art_join, where_sql=" AND ".join(where_parts))
         try:
@@ -570,7 +736,7 @@ class MetadataUpdater:
             sql_simple = """
             SELECT
                 s.idSeason, s.idShow, s.season, s.name AS cur_name, s.plot AS cur_plot,
-                t.c00 AS show_title, u.value AS tmdb_id, ui.value AS imdb_id, '' AS show_path
+                t.c00 AS show_title, u.value AS tmdb_id, ui.value AS imdb_id, '' AS tvdb_id, '' AS show_path
             FROM seasons s
             JOIN tvshow t ON s.idShow = t.idShow
             LEFT JOIN uniqueid u ON u.media_id = t.idShow AND u.media_type = 'tvshow' AND u.type = 'tmdb'
@@ -593,29 +759,41 @@ class MetadataUpdater:
     def _fetch_movies_missing_metadata(self, tables, filter_id_movie=None):
         movie_cols = self._get_table_columns("movie")
         has_crew_cols = ("c06" in movie_cols and "c15" in movie_cols) and getattr(self.settings, "update_missing_crew", True)
+        has_orig_col = ("c16" in movie_cols) and getattr(self.settings, "update_missing_tv_status_and_dates", True)
+        has_prem_col = ("premiered" in movie_cols) and getattr(self.settings, "update_missing_tv_status_and_dates", True)
         has_trailer_col = ("c19" in movie_cols) and getattr(self.settings, "update_missing_trailers", True)
         has_country_col = ("c21" in movie_cols) and getattr(self.settings, "update_missing_countries", True)
         has_set_col = ("idSet" in movie_cols) and ("sets" in tables) and getattr(self.settings, "auto_create_movie_sets", True)
         has_sd = "streamdetails" in tables
         has_al = "actor_link" in tables
+        has_tl = ("tag" in tables and "tag_link" in tables) and getattr(self.settings, "update_missing_tags", False)
         has_art = "art" in tables and getattr(self.settings, "update_missing_artwork", True)
         replace_foreign = getattr(self.settings, "replace_foreign_certifications", False)
+        desired_movie_art = self._desired_art_types("movie")
 
         sd_join = "LEFT JOIN (SELECT DISTINCT idFile FROM streamdetails) sd ON m.idFile = sd.idFile" if has_sd else ""
         al_join = "LEFT JOIN (SELECT DISTINCT media_id FROM actor_link WHERE media_type = 'movie') al ON m.idMovie = al.media_id" if has_al else ""
+        tl_join = "LEFT JOIN (SELECT DISTINCT media_id FROM tag_link WHERE media_type = 'movie') tl ON m.idMovie = tl.media_id" if has_tl else ""
+        art_in = ",".join("'{}'".format(a) for a in desired_movie_art)
         art_join = (
             "LEFT JOIN (SELECT media_id, COUNT(DISTINCT type) AS art_cnt FROM art "
-            "WHERE media_type = 'movie' AND type IN ('poster','fanart','clearlogo') AND url != '' GROUP BY media_id) ma "
+            "WHERE media_type = 'movie' AND type IN ({}) AND url != '' GROUP BY media_id) ma "
             "ON m.idMovie = ma.media_id"
-        ) if has_art else ""
+        ).format(art_in) if has_art else ""
 
         extra_conds = []
         if has_sd and getattr(self.settings, "update_missing_streamdetails", True):
             extra_conds.append("sd.idFile IS NULL")
         if has_al:
             extra_conds.append("al.media_id IS NULL")
+        if has_tl:
+            extra_conds.append("tl.media_id IS NULL")
         if has_crew_cols:
             extra_conds.append("m.c06 IS NULL OR TRIM(m.c06) = '' OR m.c15 IS NULL OR TRIM(m.c15) = ''")
+        if has_orig_col:
+            extra_conds.append("m.c16 IS NULL OR TRIM(m.c16) = ''")
+        if has_prem_col:
+            extra_conds.append("m.premiered IS NULL OR TRIM(m.premiered) = ''")
         if has_trailer_col:
             extra_conds.append("m.c19 IS NULL OR TRIM(m.c19) = ''")
         if has_country_col:
@@ -623,7 +801,7 @@ class MetadataUpdater:
         if has_set_col:
             extra_conds.append("m.idSet IS NULL OR m.idSet = 0")
         if has_art:
-            extra_conds.append("COALESCE(ma.art_cnt, 0) < 3")
+            extra_conds.append("COALESCE(ma.art_cnt, 0) < {}".format(len(desired_movie_art)))
         if replace_foreign:
             extra_conds.append("m.c12 IS NOT NULL")
         extra_sql = (" OR " + " OR ".join("({})".format(c) for c in extra_conds)) if extra_conds else ""
@@ -631,6 +809,10 @@ class MetadataUpdater:
         opt_sels = []
         if "c06" in movie_cols and "c15" in movie_cols:
             opt_sels.append("m.c06 AS cur_writers, m.c15 AS cur_directors")
+        if "c16" in movie_cols:
+            opt_sels.append("m.c16 AS cur_original_title")
+        if "premiered" in movie_cols:
+            opt_sels.append("m.premiered AS cur_premiered")
         if "c19" in movie_cols:
             opt_sels.append("m.c19 AS cur_trailer")
         if "c21" in movie_cols:
@@ -661,7 +843,7 @@ class MetadataUpdater:
             m.c12 AS cur_mpaa, m.c14 AS cur_genres, m.c18 AS cur_studios
             {opt_sel_sql},
             f.strFilename, p.strPath, u.value AS tmdb_id, ui.value AS imdb_id,
-            {sd_sel} AS has_sd, {al_sel} AS has_al
+            {sd_sel} AS has_sd, {al_sel} AS has_al, {tl_sel} AS has_tl
         FROM movie m
         JOIN files f ON m.idFile = f.idFile
         JOIN path p ON f.idPath = p.idPath
@@ -669,6 +851,7 @@ class MetadataUpdater:
         LEFT JOIN uniqueid ui ON ui.media_id = m.idMovie AND ui.media_type = 'movie' AND ui.type = 'imdb'
         {sd_join}
         {al_join}
+        {tl_join}
         {art_join}
         WHERE {where_clause}
         ORDER BY m.c00 ASC
@@ -676,17 +859,22 @@ class MetadataUpdater:
             opt_sel_sql=opt_sel_sql,
             sd_sel="CASE WHEN sd.idFile IS NOT NULL THEN 1 ELSE 0 END" if has_sd else "1",
             al_sel="CASE WHEN al.media_id IS NOT NULL THEN 1 ELSE 0 END" if has_al else "1",
+            tl_sel="CASE WHEN tl.media_id IS NOT NULL THEN 1 ELSE 0 END" if has_tl else "1",
             sd_join=sd_join,
             al_join=al_join,
+            tl_join=tl_join,
             art_join=art_join,
             where_clause=where_clause,
         )
         rows = self.adapter.query(sql, params) if params else self.adapter.query(sql)
         for r in rows:
             r["_has_crew_cols"] = ("c06" in movie_cols and "c15" in movie_cols)
+            r["_has_orig_col"] = ("c16" in movie_cols)
+            r["_has_prem_col"] = ("premiered" in movie_cols)
             r["_has_trailer_col"] = ("c19" in movie_cols)
             r["_has_country_col"] = ("c21" in movie_cols)
             r["_has_set_col"] = has_set_col
+            r["_has_tl"] = has_tl
         return rows
 
     def _fetch_sets_missing_metadata(self, tables, filter_id_set=None):
@@ -755,25 +943,49 @@ class MetadataUpdater:
         return sets_rows
 
     def _fetch_tvshows_missing_metadata(self, tables, filter_id_show=None):
+        tv_cols = self._get_table_columns("tvshow")
+        has_prem_col = ("c05" in tv_cols) and getattr(self.settings, "update_missing_tv_status_and_dates", True)
+        has_status_col = ("c15" in tv_cols) and getattr(self.settings, "update_missing_tv_status_and_dates", True)
         has_al = "actor_link" in tables
+        has_tl = ("tag" in tables and "tag_link" in tables) and getattr(self.settings, "update_missing_tags", False)
         has_art = "art" in tables and getattr(self.settings, "update_missing_artwork", True)
         replace_foreign = getattr(self.settings, "replace_foreign_certifications", False)
+        desired_tv_art = self._desired_art_types("tvshow")
 
         al_join = "LEFT JOIN (SELECT DISTINCT media_id FROM actor_link WHERE media_type = 'tvshow') al ON t.idShow = al.media_id" if has_al else ""
+        tl_join = "LEFT JOIN (SELECT DISTINCT media_id FROM tag_link WHERE media_type = 'tvshow') tl ON t.idShow = tl.media_id" if has_tl else ""
+        art_in = ",".join("'{}'".format(a) for a in desired_tv_art)
         art_join = (
             "LEFT JOIN (SELECT media_id, COUNT(DISTINCT type) AS art_cnt FROM art "
-            "WHERE media_type = 'tvshow' AND type IN ('poster','fanart','clearlogo') AND url != '' GROUP BY media_id) ta "
+            "WHERE media_type = 'tvshow' AND type IN ({}) AND url != '' GROUP BY media_id) ta "
             "ON t.idShow = ta.media_id"
-        ) if has_art else ""
+        ).format(art_in) if has_art else ""
 
         extra_conds = []
         if has_al:
             extra_conds.append("al.media_id IS NULL")
+        if has_tl:
+            extra_conds.append("tl.media_id IS NULL")
+        if has_prem_col:
+            extra_conds.append("t.c05 IS NULL OR TRIM(t.c05) = ''")
+        if has_status_col:
+            extra_conds.append("t.c15 IS NULL OR TRIM(t.c15) = ''")
         if has_art:
-            extra_conds.append("COALESCE(ta.art_cnt, 0) < 3")
+            extra_conds.append("COALESCE(ta.art_cnt, 0) < {}".format(len(desired_tv_art)))
         if replace_foreign:
             extra_conds.append("t.c13 IS NOT NULL")
         extra_sql = (" OR " + " OR ".join("({})".format(c) for c in extra_conds)) if extra_conds else ""
+
+        opt_sels = []
+        opt_grps = []
+        if "c05" in tv_cols:
+            opt_sels.append("t.c05 AS cur_premiered")
+            opt_grps.append("t.c05")
+        if "c15" in tv_cols:
+            opt_sels.append("t.c15 AS cur_status")
+            opt_grps.append("t.c15")
+        opt_sel_sql = (", " + ", ".join(opt_sels)) if opt_sels else ""
+        opt_grp_sql = (", " + ", ".join(opt_grps)) if opt_grps else ""
 
         if filter_id_show is not None:
             where_clause = "t.idShow = %s"
@@ -791,9 +1003,10 @@ class MetadataUpdater:
         sql = """
         SELECT
             t.idShow, t.c00 AS title,
-            t.c01 AS cur_plot, t.c08 AS cur_genres, t.c13 AS cur_mpaa, t.c14 AS cur_studios,
+            t.c01 AS cur_plot, t.c08 AS cur_genres, t.c13 AS cur_mpaa, t.c14 AS cur_studios
+            {opt_sel_sql},
             u.value AS tmdb_id, ui.value AS imdb_id, utv.value AS tvdb_id, MIN(p.strPath) AS show_path,
-            {al_sel} AS has_al
+            {al_sel} AS has_al, {tl_sel} AS has_tl
         FROM tvshow t
         LEFT JOIN uniqueid u ON u.media_id = t.idShow AND u.media_type = 'tvshow' AND u.type = 'tmdb'
         LEFT JOIN uniqueid ui ON ui.media_id = t.idShow AND ui.media_type = 'tvshow' AND ui.type = 'imdb'
@@ -801,28 +1014,41 @@ class MetadataUpdater:
         LEFT JOIN tvshowlinkpath tlp ON tlp.idShow = t.idShow
         LEFT JOIN path p ON tlp.idPath = p.idPath
         {al_join}
+        {tl_join}
         {art_join}
         WHERE {where_clause}
-        GROUP BY t.idShow, t.c00, t.c01, t.c08, t.c13, t.c14, u.value, ui.value, utv.value {al_grp}
+        GROUP BY t.idShow, t.c00, t.c01, t.c08, t.c13, t.c14{opt_grp_sql}, u.value, ui.value, utv.value {al_grp} {tl_grp}
         ORDER BY t.c00 ASC
         """.format(
+            opt_sel_sql=opt_sel_sql,
+            opt_grp_sql=opt_grp_sql,
             al_sel="CASE WHEN al.media_id IS NOT NULL THEN 1 ELSE 0 END" if has_al else "1",
+            tl_sel="CASE WHEN tl.media_id IS NOT NULL THEN 1 ELSE 0 END" if has_tl else "1",
             al_join=al_join,
+            tl_join=tl_join,
             art_join=art_join,
             where_clause=where_clause,
-            al_grp=", al.media_id" if has_al else ""
+            al_grp=", al.media_id" if has_al else "",
+            tl_grp=", tl.media_id" if has_tl else "",
         )
-        return self.adapter.query(sql, params) if params else self.adapter.query(sql)
+        rows = self.adapter.query(sql, params) if params else self.adapter.query(sql)
+        for r in rows:
+            r["_has_prem_col"] = ("c05" in tv_cols)
+            r["_has_status_col"] = ("c15" in tv_cols)
+            r["_has_tl"] = has_tl
+        return rows
 
     def _fetch_episodes_missing_metadata(self, tables, filter_id_episode=None, filter_id_show=None):
         ep_cols = self._get_table_columns("episode")
         has_crew_cols = ("c04" in ep_cols and "c10" in ep_cols) and getattr(self.settings, "update_missing_crew", True)
         has_sd = "streamdetails" in tables
+        has_al = ("actor_link" in tables) and getattr(self.settings, "update_episode_guest_cast", True)
         has_art = "art" in tables and getattr(self.settings, "update_missing_artwork", True)
         replace_auto_ep = getattr(self.settings, "replace_autogenerated_episode_thumbs", False)
         fix_titles = getattr(self.settings, "update_placeholder_episode_titles", True)
 
         sd_join = "LEFT JOIN (SELECT DISTINCT idFile FROM streamdetails) sd ON e.idFile = sd.idFile" if has_sd else ""
+        al_join = "LEFT JOIN (SELECT DISTINCT media_id FROM actor_link WHERE media_type = 'episode') al ON e.idEpisode = al.media_id" if has_al else ""
         art_join = (
             "LEFT JOIN (SELECT media_id, MAX(url) AS thumb_url FROM art "
             "WHERE media_type = 'episode' AND type = 'thumb' GROUP BY media_id) ea "
@@ -832,6 +1058,8 @@ class MetadataUpdater:
         extra_conds = []
         if has_sd and getattr(self.settings, "update_missing_streamdetails", True):
             extra_conds.append("sd.idFile IS NULL")
+        if has_al:
+            extra_conds.append("al.media_id IS NULL")
         if fix_titles:
             extra_conds.append(
                 "e.c00 IS NULL OR TRIM(e.c00) = '' OR UPPER(TRIM(e.c00)) IN ('TBA','TBD','UNTITLED') "
@@ -868,7 +1096,7 @@ class MetadataUpdater:
             e.idEpisode, e.idFile, e.idShow, e.c00 AS ep_title, e.c01 AS cur_plot, e.c09 AS cur_runtime,
             e.c12 AS season_num, e.c13 AS episode_num {crew_sel},
             t.c00 AS show_title, f.strFilename, p.strPath, u.value AS show_tmdb_id, ui.value AS show_imdb_id,
-            {sd_sel} AS has_sd
+            {sd_sel} AS has_sd, {al_sel} AS has_al
         FROM episode e
         JOIN tvshow t ON e.idShow = t.idShow
         JOIN files f ON e.idFile = f.idFile
@@ -876,13 +1104,16 @@ class MetadataUpdater:
         LEFT JOIN uniqueid u ON u.media_id = t.idShow AND u.media_type = 'tvshow' AND u.type = 'tmdb'
         LEFT JOIN uniqueid ui ON ui.media_id = t.idShow AND ui.media_type = 'tvshow' AND ui.type = 'imdb'
         {sd_join}
+        {al_join}
         {art_join}
         WHERE {where_clause}
         ORDER BY t.c00 ASC, e.idEpisode ASC
         """.format(
             crew_sel=crew_sel,
             sd_sel="CASE WHEN sd.idFile IS NOT NULL THEN 1 ELSE 0 END" if has_sd else "1",
+            al_sel="CASE WHEN al.media_id IS NOT NULL THEN 1 ELSE 0 END" if has_al else "1",
             sd_join=sd_join,
+            al_join=al_join,
             art_join=art_join,
             where_clause=where_clause,
         )
@@ -910,7 +1141,7 @@ class MetadataUpdater:
         need_plot = ((not cur_plot) or (not only_missing)) and not self._is_field_locked("season", id_season, "plot")
         is_generic_name = (not cur_name) or cur_name.lower() == "season {}".format(season_num)
         need_name = update_names and (is_generic_name or not only_missing) and not self._is_field_locked("season", id_season, "name")
-        missing_art = self._missing_art_types("season", id_season, ("poster",))
+        missing_art = self._missing_art_types("season", id_season, self._desired_art_types("season"))
 
         if not (need_plot or need_name or missing_art):
             return None
@@ -937,7 +1168,7 @@ class MetadataUpdater:
             still_plot = need_plot and not new_plot
             still_name = need_name and not new_name
             still_art = [at for at in missing_art if at not in art]
-            if (still_plot or still_name or still_art) and self.tmdb.is_available():
+            if (still_plot or still_name or ("poster" in still_art)) and self.tmdb.is_available():
                 resolved_tmdb, newly_resolved = self._resolve_tmdb_id(tmdb_id, row.get("imdb_id"), "tvshow")
                 if newly_resolved and row.get("idShow"):
                     uniqueids.append((int(row["idShow"]), "tvshow", "tmdb", resolved_tmdb))
@@ -958,6 +1189,18 @@ class MetadataUpdater:
                         if added_tmdb or newly_resolved:
                             sources.append("TMDbHelper")
 
+        still_art = [at for at in missing_art if at not in art]
+        tvdb_id = (row.get("tvdb_id") or "").strip()
+        if still_art and tvdb_id and self.fanart.is_available():
+            fa_s = self.fanart.get_season_art(tvdb_id, season_num)
+            added_fa = False
+            for at in still_art:
+                if fa_s.get(at):
+                    art[at] = fa_s[at]
+                    added_fa = True
+            if added_fa:
+                sources.append("Fanart.tv")
+
         fields, old_fields = {}, {}
         if need_plot and new_plot and new_plot != cur_plot:
             fields["plot"] = new_plot
@@ -969,7 +1212,7 @@ class MetadataUpdater:
         if (
             (need_plot and "plot" not in fields)
             or (need_name and "name" not in fields)
-            or any(at not in art for at in missing_art)
+            or ("poster" in missing_art and "poster" not in art)
         ):
             self._mark_unresolved("season:{}".format(id_season))
 
@@ -996,6 +1239,8 @@ class MetadataUpdater:
 
         cur_plot = (row.get("cur_plot") or "").strip()
         cur_tagline = (row.get("cur_tagline") or "").strip()
+        cur_orig_title = (row.get("cur_original_title") or "").strip()
+        cur_premiered = (row.get("cur_premiered") or "").strip()
         cur_rt = (row.get("cur_runtime") or "").strip()
         cur_mpaa = (row.get("cur_mpaa") or "").strip()
         cur_genres = (row.get("cur_genres") or "").strip()
@@ -1005,16 +1250,22 @@ class MetadataUpdater:
         cur_trailer = (row.get("cur_trailer") or "").strip()
         cur_countries = (row.get("cur_countries") or "").strip()
         cur_id_set = _safe_int(row.get("cur_id_set"), 0)
+        cur_imdb_id = (row.get("imdb_id") or "").strip()
 
         cert_country = getattr(self.settings, "certification_country", "US") or "US"
         replace_foreign = getattr(self.settings, "replace_foreign_certifications", False)
+        fill_dates = getattr(self.settings, "update_missing_tv_status_and_dates", True)
         has_crew_cols = bool(row.get("_has_crew_cols")) and getattr(self.settings, "update_missing_crew", True)
+        has_orig_col = bool(row.get("_has_orig_col")) and fill_dates
+        has_prem_col = bool(row.get("_has_prem_col")) and fill_dates
         has_trailer_col = bool(row.get("_has_trailer_col")) and getattr(self.settings, "update_missing_trailers", True)
         has_country_col = bool(row.get("_has_country_col")) and getattr(self.settings, "update_missing_countries", True)
         has_set_col = bool(row.get("_has_set_col")) and getattr(self.settings, "auto_create_movie_sets", True)
 
         need_plot = (not cur_plot) and not self._is_field_locked("movie", id_movie, "plot")
         need_tagline = (not cur_tagline) and not self._is_field_locked("movie", id_movie, "tagline")
+        need_orig = has_orig_col and (not cur_orig_title) and not self._is_field_locked("movie", id_movie, "originaltitle")
+        need_premiered = has_prem_col and (not cur_premiered) and not self._is_field_locked("movie", id_movie, "premiered")
         need_runtime = (not cur_rt or cur_rt == "0") and not self._is_field_locked("movie", id_movie, "runtime")
         need_mpaa = (
             (not cur_mpaa) or (replace_foreign and is_foreign_certification(cur_mpaa, cert_country))
@@ -1027,17 +1278,23 @@ class MetadataUpdater:
         need_countries = has_country_col and (not cur_countries) and not self._is_field_locked("movie", id_movie, "countries")
         need_set = has_set_col and (cur_id_set <= 0) and not self._is_field_locked("movie", id_movie, "set")
         need_cast = (not bool(row.get("has_al", 1))) and not self._is_field_locked("movie", id_movie, "cast")
+        need_tags = (
+            bool(row.get("_has_tl"))
+            and (not bool(row.get("has_tl", 1)))
+            and getattr(self.settings, "update_missing_tags", False)
+            and not self._is_field_locked("movie", id_movie, "tags")
+        )
         need_sd = (
             (not bool(row.get("has_sd", 1)))
             and getattr(self.settings, "update_missing_streamdetails", True)
             and not self._is_field_locked("movie", id_movie, "streamdetails")
         )
-        missing_art = self._missing_art_types("movie", id_movie, ("poster", "fanart", "clearlogo"))
+        missing_art = self._missing_art_types("movie", id_movie, self._desired_art_types("movie"))
 
         if not any((
-            need_plot, need_tagline, need_runtime, need_mpaa, need_genres, need_studios,
+            need_plot, need_tagline, need_orig, need_premiered, need_runtime, need_mpaa, need_genres, need_studios,
             need_directors, need_writers, need_trailer, need_countries, need_set,
-            need_cast, need_sd, missing_art
+            need_cast, need_tags, need_sd, missing_art
         )):
             return None
 
@@ -1052,9 +1309,10 @@ class MetadataUpdater:
             nfo_data = self._read_nfo_in_folder(path, [base_name + ".nfo", "movie.nfo"])
 
         fields, old_fields, art = {}, {}, {}
-        genres, studios, countries, cast, directors, writers, streams, uniqueids = [], [], [], [], [], [], [], []
+        genres, studios, countries, tags, cast, directors, writers, streams, uniqueids = [], [], [], [], [], [], [], [], []
         set_candidate = None
         nfo_foreign_mpaa = ""
+        effective_imdb_id = cur_imdb_id
 
         if need_plot and nfo_data["plot"]:
             fields["c01"] = nfo_data["plot"]
@@ -1062,6 +1320,12 @@ class MetadataUpdater:
         if need_tagline and nfo_data["tagline"]:
             fields["c03"] = nfo_data["tagline"]
             old_fields["c03"] = cur_tagline
+        if need_orig and nfo_data["original_title"]:
+            fields["c16"] = nfo_data["original_title"]
+            old_fields["c16"] = cur_orig_title
+        if need_premiered and nfo_data["premiered"]:
+            fields["premiered"] = nfo_data["premiered"]
+            old_fields["premiered"] = cur_premiered
         if need_runtime and nfo_data["runtime_sec"]:
             fields["c11"] = nfo_data["runtime_sec"]
             old_fields["c11"] = cur_rt
@@ -1083,6 +1347,8 @@ class MetadataUpdater:
             countries = nfo_data["countries"]
             fields["c21"] = " / ".join(countries)
             old_fields["c21"] = cur_countries
+        if need_tags and nfo_data["tags"]:
+            tags = nfo_data["tags"]
         if need_trailer and nfo_data["trailer"]:
             fields["c19"] = nfo_data["trailer"]
             old_fields["c19"] = cur_trailer
@@ -1109,32 +1375,40 @@ class MetadataUpdater:
         if need_sd and nfo_data["streams"]:
             streams = nfo_data["streams"]
 
-        if fields or cast or directors or writers or countries or art or streams or set_candidate:
+        if fields or cast or directors or writers or countries or tags or art or streams or set_candidate:
             sources.append("NFO")
 
         resolved_tmdb = ""
+        core_missing_art = [at for at in missing_art if at in ("poster", "fanart", "clearlogo")]
         still_needs_tmdb = (
             (need_plot and "c01" not in fields)
             or (need_tagline and "c03" not in fields)
+            or (need_orig and "c16" not in fields)
+            or (need_premiered and "premiered" not in fields)
             or (need_runtime and "c11" not in fields)
             or (need_mpaa and "c12" not in fields)
             or (need_genres and not genres)
             or (need_studios and not studios)
             or (need_countries and not countries)
+            or (need_tags and not tags)
             or (need_trailer and "c19" not in fields)
             or (need_directors and not directors)
             or (need_writers and not writers)
             or (need_set and not set_candidate)
             or (need_cast and not cast)
-            or any(at not in art for at in missing_art)
+            or any(at not in art for at in core_missing_art)
         )
         if still_needs_tmdb and getattr(self.settings, "season_scan_tmdb", True) and self.tmdb.is_available():
-            resolved_tmdb, newly_resolved = self._resolve_tmdb_id(tmdb_id, row.get("imdb_id"), "movie")
+            resolved_tmdb, newly_resolved = self._resolve_tmdb_id(tmdb_id, effective_imdb_id, "movie")
             if newly_resolved:
                 uniqueids.append((id_movie, "movie", "tmdb", resolved_tmdb))
             td = self.tmdb.get_movie_details(resolved_tmdb) if resolved_tmdb else None
             if td:
                 added_tmdb = False
+                if td.get("imdb_id") and not effective_imdb_id:
+                    effective_imdb_id = td["imdb_id"]
+                    uniqueids.append((id_movie, "movie", "imdb", effective_imdb_id))
+                    added_tmdb = True
                 if need_plot and "c01" not in fields and td.get("plot"):
                     fields["c01"] = td["plot"]
                     old_fields["c01"] = cur_plot
@@ -1142,6 +1416,14 @@ class MetadataUpdater:
                 if need_tagline and "c03" not in fields and td.get("tagline"):
                     fields["c03"] = td["tagline"]
                     old_fields["c03"] = cur_tagline
+                    added_tmdb = True
+                if need_orig and "c16" not in fields and td.get("original_title"):
+                    fields["c16"] = td["original_title"]
+                    old_fields["c16"] = cur_orig_title
+                    added_tmdb = True
+                if need_premiered and "premiered" not in fields and td.get("premiered"):
+                    fields["premiered"] = td["premiered"]
+                    old_fields["premiered"] = cur_premiered
                     added_tmdb = True
                 if need_runtime and "c11" not in fields and td.get("runtime_sec"):
                     fields["c11"] = td["runtime_sec"]
@@ -1165,6 +1447,9 @@ class MetadataUpdater:
                     countries = td["countries"]
                     fields["c21"] = " / ".join(countries)
                     old_fields["c21"] = cur_countries
+                    added_tmdb = True
+                if need_tags and not tags and td.get("tags"):
+                    tags = td["tags"]
                     added_tmdb = True
                 if need_trailer and "c19" not in fields and td.get("trailer"):
                     fields["c19"] = td["trailer"]
@@ -1211,7 +1496,7 @@ class MetadataUpdater:
             or ("poster" in missing_art and "poster" not in art)
         )
         if still_needs_omdb and getattr(self.settings, "omdb_fallback_enabled", True) and self.omdb.is_available():
-            od = self.omdb.get_by_imdb(row.get("imdb_id")) or self.omdb.get_by_title(row.get("title"), "movie")
+            od = self.omdb.get_by_imdb(effective_imdb_id) or self.omdb.get_by_title(row.get("title"), "movie")
             if od:
                 added_omdb = False
                 if need_plot and "c01" not in fields and od.get("plot"):
@@ -1267,10 +1552,10 @@ class MetadataUpdater:
                 if "NFO" not in sources and "TMDbHelper" not in sources:
                     sources.append("LocalCertMap")
 
-        # 4. Optional Fanart.tv fallback for missing artwork
+        # 4. Optional Fanart.tv fallback for missing & extended artwork (0 extra API calls per movie)
         still_art = [at for at in missing_art if at not in art]
         if still_art and self.fanart.is_available():
-            fa_id = resolved_tmdb or tmdb_id or (row.get("imdb_id") or "").strip()
+            fa_id = resolved_tmdb or tmdb_id or effective_imdb_id
             if fa_id:
                 fa = self.fanart.get_movie_art(fa_id)
                 added_fa = False
@@ -1286,12 +1571,12 @@ class MetadataUpdater:
             or (need_runtime and "c11" not in fields)
             or (need_mpaa and "c12" not in fields)
             or (need_genres and not genres)
-            or any(at not in art for at in missing_art)
+            or any(at not in art for at in core_missing_art)
         ):
             self._mark_unresolved("movie:{}".format(id_movie))
 
         if not (
-            fields or genres or studios or countries or cast or directors
+            fields or genres or studios or countries or tags or cast or directors
             or writers or art or streams or uniqueids or set_candidate
         ):
             return None
@@ -1306,6 +1591,7 @@ class MetadataUpdater:
             genres=genres,
             studios=studios,
             countries=countries,
+            tags=tags,
             cast=cast,
             directors=directors,
             writers=writers,
@@ -1420,22 +1706,38 @@ class MetadataUpdater:
             return None
 
         cur_plot = (row.get("cur_plot") or "").strip()
+        cur_premiered = (row.get("cur_premiered") or "").strip()
+        cur_status = (row.get("cur_status") or "").strip()
         cur_genres = (row.get("cur_genres") or "").strip()
         cur_mpaa = (row.get("cur_mpaa") or "").strip()
         cur_studios = (row.get("cur_studios") or "").strip()
+        cur_imdb_id = (row.get("imdb_id") or "").strip()
+        cur_tvdb_id = (row.get("tvdb_id") or "").strip()
         cert_country = getattr(self.settings, "certification_country", "US") or "US"
         replace_foreign = getattr(self.settings, "replace_foreign_certifications", False)
+        fill_dates = getattr(self.settings, "update_missing_tv_status_and_dates", True)
 
         need_plot = (not cur_plot) and not self._is_field_locked("tvshow", id_show, "plot")
+        need_premiered = bool(row.get("_has_prem_col")) and fill_dates and (not cur_premiered) and not self._is_field_locked("tvshow", id_show, "premiered")
+        need_status = bool(row.get("_has_status_col")) and fill_dates and (not cur_status) and not self._is_field_locked("tvshow", id_show, "status")
         need_genres = (not cur_genres) and not self._is_field_locked("tvshow", id_show, "genres")
         need_mpaa = (
             (not cur_mpaa) or (replace_foreign and is_foreign_certification(cur_mpaa, cert_country))
         ) and not self._is_field_locked("tvshow", id_show, "mpaa")
         need_studios = (not cur_studios) and not self._is_field_locked("tvshow", id_show, "studios")
         need_cast = (not bool(row.get("has_al", 1))) and not self._is_field_locked("tvshow", id_show, "cast")
-        missing_art = self._missing_art_types("tvshow", id_show, ("poster", "fanart", "clearlogo"))
+        need_tags = (
+            bool(row.get("_has_tl"))
+            and (not bool(row.get("has_tl", 1)))
+            and getattr(self.settings, "update_missing_tags", False)
+            and not self._is_field_locked("tvshow", id_show, "tags")
+        )
+        missing_art = self._missing_art_types("tvshow", id_show, self._desired_art_types("tvshow"))
 
-        if not any((need_plot, need_genres, need_mpaa, need_studios, need_cast, missing_art)):
+        if not any((
+            need_plot, need_premiered, need_status, need_genres, need_mpaa,
+            need_studios, need_cast, need_tags, missing_art
+        )):
             return None
 
         show_path = row.get("show_path") or ""
@@ -1443,12 +1745,20 @@ class MetadataUpdater:
         nfo_data = self._read_tvshow_nfo(show_path) if (getattr(self.settings, "season_scan_nfo", True) and show_path) else _parse_nfo_fields("")
 
         fields, old_fields, art = {}, {}, {}
-        genres, studios, cast, uniqueids, sources = [], [], [], [], []
+        genres, studios, tags, cast, uniqueids, sources = [], [], [], [], [], []
         nfo_foreign_mpaa = ""
+        effective_imdb_id = cur_imdb_id
+        effective_tvdb_id = cur_tvdb_id
 
         if need_plot and nfo_data["plot"]:
             fields["c01"] = nfo_data["plot"]
             old_fields["c01"] = cur_plot
+        if need_premiered and nfo_data["premiered"]:
+            fields["c05"] = nfo_data["premiered"]
+            old_fields["c05"] = cur_premiered
+        if need_status and nfo_data["status"]:
+            fields["c15"] = nfo_data["status"]
+            old_fields["c15"] = cur_status
         if need_genres and nfo_data["genres"]:
             genres = nfo_data["genres"]
             fields["c08"] = " / ".join(genres)
@@ -1463,32 +1773,58 @@ class MetadataUpdater:
             studios = nfo_data["studios"]
             fields["c14"] = " / ".join(studios)
             old_fields["c14"] = cur_studios
+        if need_tags and nfo_data["tags"]:
+            tags = nfo_data["tags"]
         if need_cast and nfo_data["cast"]:
             cast = nfo_data["cast"]
         for at in missing_art:
             if nfo_data["art"].get(at):
                 art[at] = nfo_data["art"][at]
-        if fields or cast or art:
+        if fields or cast or tags or art:
             sources.append("NFO")
 
+        core_missing_art = [at for at in missing_art if at in ("poster", "fanart", "clearlogo")]
+        need_tvdb_for_fanart = bool(
+            [at for at in missing_art if at not in art] and not effective_tvdb_id and self.fanart.is_available()
+        )
         still_needs_tmdb = (
             (need_plot and "c01" not in fields)
+            or (need_premiered and "c05" not in fields)
+            or (need_status and "c15" not in fields)
             or (need_genres and not genres)
             or (need_mpaa and "c13" not in fields)
             or (need_studios and not studios)
+            or (need_tags and not tags)
             or (need_cast and not cast)
-            or any(at not in art for at in missing_art)
+            or any(at not in art for at in core_missing_art)
+            or need_tvdb_for_fanart
         )
         if still_needs_tmdb and getattr(self.settings, "season_scan_tmdb", True) and self.tmdb.is_available():
-            resolved_tmdb, newly_resolved = self._resolve_tmdb_id(tmdb_id, row.get("imdb_id"), "tvshow")
+            resolved_tmdb, newly_resolved = self._resolve_tmdb_id(tmdb_id, effective_imdb_id, "tvshow")
             if newly_resolved:
                 uniqueids.append((id_show, "tvshow", "tmdb", resolved_tmdb))
             td = self.tmdb.get_tvshow_details(resolved_tmdb) if resolved_tmdb else None
             if td:
                 added = False
+                if td.get("imdb_id") and not effective_imdb_id:
+                    effective_imdb_id = td["imdb_id"]
+                    uniqueids.append((id_show, "tvshow", "imdb", effective_imdb_id))
+                    added = True
+                if td.get("tvdb_id") and not effective_tvdb_id:
+                    effective_tvdb_id = td["tvdb_id"]
+                    uniqueids.append((id_show, "tvshow", "tvdb", effective_tvdb_id))
+                    added = True
                 if need_plot and "c01" not in fields and td.get("plot"):
                     fields["c01"] = td["plot"]
                     old_fields["c01"] = cur_plot
+                    added = True
+                if need_premiered and "c05" not in fields and td.get("premiered"):
+                    fields["c05"] = td["premiered"]
+                    old_fields["c05"] = cur_premiered
+                    added = True
+                if need_status and "c15" not in fields and td.get("status"):
+                    fields["c15"] = td["status"]
+                    old_fields["c15"] = cur_status
                     added = True
                 if need_genres and not genres and td.get("genres"):
                     genres = td["genres"]
@@ -1503,6 +1839,9 @@ class MetadataUpdater:
                     studios = td["studios"]
                     fields["c14"] = " / ".join(studios)
                     old_fields["c14"] = cur_studios
+                    added = True
+                if need_tags and not tags and td.get("tags"):
+                    tags = td["tags"]
                     added = True
                 if need_cast and not cast and td.get("cast"):
                     cast = td["cast"]
@@ -1526,8 +1865,8 @@ class MetadataUpdater:
                     sources.append("LocalCertMap")
 
         still_art = [at for at in missing_art if at not in art]
-        if still_art and self.fanart.is_available() and (row.get("tvdb_id") or "").strip():
-            fa = self.fanart.get_tvshow_art(row["tvdb_id"].strip())
+        if still_art and self.fanart.is_available() and effective_tvdb_id:
+            fa = self.fanart.get_tvshow_art(effective_tvdb_id)
             added_fa = False
             for at in still_art:
                 if fa.get(at):
@@ -1540,11 +1879,11 @@ class MetadataUpdater:
             (need_plot and "c01" not in fields)
             or (need_genres and not genres)
             or (need_mpaa and "c13" not in fields)
-            or any(at not in art for at in missing_art)
+            or any(at not in art for at in core_missing_art)
         ):
             self._mark_unresolved("tvshow:{}".format(id_show))
 
-        if not (fields or genres or studios or cast or art or uniqueids):
+        if not (fields or genres or studios or tags or cast or art or uniqueids):
             return None
 
         return MetadataChange(
@@ -1556,6 +1895,7 @@ class MetadataUpdater:
             old_fields=old_fields,
             genres=genres,
             studios=studios,
+            tags=tags,
             cast=cast,
             art=art,
             uniqueids=uniqueids,
@@ -1584,6 +1924,11 @@ class MetadataUpdater:
         need_runtime = (not cur_rt or cur_rt == "0") and not self._is_field_locked("episode", id_ep, "runtime")
         need_directors = has_crew_cols and (not cur_directors) and not self._is_field_locked("episode", id_ep, "directors")
         need_writers = has_crew_cols and (not cur_writers) and not self._is_field_locked("episode", id_ep, "writers")
+        need_cast = (
+            getattr(self.settings, "update_episode_guest_cast", True)
+            and (not bool(row.get("has_al", 1)))
+            and not self._is_field_locked("episode", id_ep, "cast")
+        )
         need_sd = (
             (not bool(row.get("has_sd", 1)))
             and getattr(self.settings, "update_missing_streamdetails", True)
@@ -1591,7 +1936,7 @@ class MetadataUpdater:
         )
         missing_art = self._missing_art_types("episode", id_ep, ("thumb",))
 
-        if not any((need_title, need_plot, need_runtime, need_directors, need_writers, need_sd, missing_art)):
+        if not any((need_title, need_plot, need_runtime, need_directors, need_writers, need_cast, need_sd, missing_art)):
             return None
 
         path = (row.get("strPath") or "").rstrip("/\\") + "/"
@@ -1606,7 +1951,7 @@ class MetadataUpdater:
             nfo_data = self._read_nfo_in_folder(path, [base_name + ".nfo"])
 
         fields, old_fields, art = {}, {}, {}
-        directors, writers, streams, uniqueids, sources = [], [], [], [], []
+        cast, directors, writers, streams, uniqueids, sources = [], [], [], [], [], []
 
         if need_title and nfo_data["title"] and not is_placeholder_episode_title(nfo_data["title"]) and nfo_data["title"] != cur_title:
             fields["c00"] = nfo_data["title"]
@@ -1625,12 +1970,14 @@ class MetadataUpdater:
             writers = nfo_data["writers"]
             fields["c04"] = " / ".join(w["name"] for w in writers)
             old_fields["c04"] = cur_writers
+        if need_cast and nfo_data["cast"]:
+            cast = nfo_data["cast"]
         for at in missing_art:
             if nfo_data["art"].get(at):
                 art[at] = nfo_data["art"][at]
         if need_sd and nfo_data["streams"]:
             streams = nfo_data["streams"]
-        if fields or directors or writers or art or streams:
+        if fields or cast or directors or writers or art or streams:
             sources.append("NFO")
 
         still_needs_tmdb = (
@@ -1639,6 +1986,7 @@ class MetadataUpdater:
             or (need_runtime and "c09" not in fields)
             or (need_directors and not directors)
             or (need_writers and not writers)
+            or (need_cast and not cast)
             or any(at not in art for at in missing_art)
         )
         if still_needs_tmdb and getattr(self.settings, "season_scan_tmdb", True) and s_num >= 0 and e_num >= 0 and self.tmdb.is_available():
@@ -1670,6 +2018,9 @@ class MetadataUpdater:
                     fields["c04"] = " / ".join(w["name"] for w in writers)
                     old_fields["c04"] = cur_writers
                     added = True
+                if need_cast and not cast and td.get("cast"):
+                    cast = td["cast"]
+                    added = True
                 for at in missing_art:
                     if at not in art and (td.get("art") or {}).get(at):
                         art[at] = td["art"][at]
@@ -1685,7 +2036,7 @@ class MetadataUpdater:
         ):
             self._mark_unresolved("episode:{}".format(id_ep))
 
-        if not (fields or directors or writers or art or streams or uniqueids):
+        if not (fields or cast or directors or writers or art or streams or uniqueids):
             return None
 
         display_ep_title = fields.get("c00") or cur_title or fname
@@ -1699,6 +2050,7 @@ class MetadataUpdater:
             media_label=label,
             fields=fields,
             old_fields=old_fields,
+            cast=cast,
             directors=directors,
             writers=writers,
             art=art,
@@ -1767,18 +2119,12 @@ class MetadataUpdater:
     # Orchestration & Single-Item Scanner
     # ------------------------------------------------------------------
     def _get_meta_state_path(self):
-        addon_data = translate_path("special://profile/addon_data/script.metadata.updatarr/")
-        return os.path.join(addon_data, "metadata_scan_state.json")
+        return get_metadata_scan_state_path()
 
     @staticmethod
     def _retry_backoff_seconds(attempts):
         """Exponential backoff TTL for items with unfillable metadata gaps: 24h -> 7d -> 30d."""
-        att = max(1, int(attempts or 1))
-        if att <= 1:
-            return 86400
-        if att == 2:
-            return 7 * 86400
-        return 30 * 86400
+        return _retry_backoff_seconds_for(attempts)
 
     def _load_meta_scan_state(self, db_key, now_ts=None):
         """
@@ -1890,8 +2236,9 @@ class MetadataUpdater:
 
         self._lock_mgr = FieldLockManager(self._db_key())
         tables = self._get_table_set()
-        self._preload_art_map(tables)
         mtype = (media_type or "").strip().lower()
+        art_scope = ("tvshow", "season", "episode") if mtype == "tvshow" else (mtype,)
+        self._preload_art_map(tables, media_types=art_scope)
         mid = int(media_id)
         changes = []
 
@@ -1961,7 +2308,18 @@ class MetadataUpdater:
         excl_tokens = get_exclusion_tokens(self.settings)
 
         tables = self._get_table_set()
-        self._preload_art_map(tables)
+        art_scopes = []
+        if include_seasons and "seasons" in tables:
+            art_scopes.append("season")
+        if include_tvshows and "tvshow" in tables:
+            art_scopes.append("tvshow")
+        if include_movies and "movie" in tables:
+            art_scopes.append("movie")
+        if include_sets and "sets" in tables and getattr(self.settings, "update_missing_set_metadata", True):
+            art_scopes.append("set")
+        if include_episodes and "episode" in tables:
+            art_scopes.append("episode")
+        self._preload_art_map(tables, media_types=art_scopes)
         raw_work = []
 
         if include_seasons and "seasons" in tables:
@@ -2119,6 +2477,7 @@ class MetadataUpdater:
             ("genre_link", any(ch.genres for ch in changes)),
             ("studio_link", any(ch.studios for ch in changes)),
             ("country_link", any(ch.countries for ch in changes)),
+            ("tag_link", any(ch.tags for ch in changes)),
             ("actor_link", any(ch.cast for ch in changes)),
             ("director_link", any(ch.directors for ch in changes)),
             ("writer_link", any(ch.writers for ch in changes)),
@@ -2132,6 +2491,22 @@ class MetadataUpdater:
             scopes.append({"table": "uniqueid", "col": "media_id", "media_type": mt, "ids": sorted(umids)})
 
         return scopes or None
+
+    def _query_scoped_by_mtype(self, table_name, cols_sql, by_mtype, chunk_size=500):
+        """Query only rows for specific `(media_type, media_id)` sets instead of pulling full tables."""
+        rows_out = []
+        for mtype, id_set in sorted((by_mtype or {}).items()):
+            ids = sorted({int(x) for x in id_set if x is not None})
+            if not ids:
+                continue
+            for i in range(0, len(ids), chunk_size):
+                chunk = ids[i:i + chunk_size]
+                ph = ",".join(["%s"] * len(chunk))
+                sql = "SELECT {} FROM {} WHERE media_type = %s AND media_id IN ({})".format(
+                    cols_sql, table_name, ph
+                )
+                rows_out.extend(self.adapter.query(sql, (mtype,) + tuple(chunk)))
+        return rows_out
 
     def apply_metadata_changes(self, changes, progress_callback=None):
         """Take a backup of touched tables/rows, apply MetadataChange updates, record audit, and invalidate overwritten textures."""
@@ -2147,6 +2522,8 @@ class MetadataUpdater:
             touched.add("genre_link")
         if any(ch.studios for ch in changes):
             touched.add("studio_link")
+        if any(ch.tags for ch in changes):
+            touched.add("tag_link")
         if any(ch.cast for ch in changes):
             touched.add("actor_link")
         if any(ch.directors for ch in changes):
@@ -2165,58 +2542,83 @@ class MetadataUpdater:
         tables = self._get_table_set()
         audit_mgr = AuditManager(self._db_key())
 
-        # Preload lookup caches AND existing link sets
+        def _collect_mtype_ids(predicate):
+            mapping = {}
+            for ch in changes:
+                if predicate(ch) and ch.id_val is not None and ch.media_type:
+                    mapping.setdefault(ch.media_type, set()).add(int(ch.id_val))
+            return mapping
+
+        # Preload lookup caches AND row-scoped existing links (avoids full-table scans on MariaDB!)
         genre_cache = {}
         existing_genre_links = set()
-        if "genre" in tables and "genre_link" in tables:
+        genre_scope = _collect_mtype_ids(lambda c: bool(c.genres))
+        if genre_scope and "genre" in tables and "genre_link" in tables:
             for r in self.adapter.query("SELECT genre_id, name FROM genre"):
                 if r.get("name"):
                     genre_cache[_norm_lookup_key(r["name"])] = r["genre_id"]
-            if any(ch.genres for ch in changes):
-                for r in self.adapter.query("SELECT genre_id, media_id, media_type FROM genre_link"):
-                    existing_genre_links.add((r["genre_id"], r["media_id"], r["media_type"]))
+            for r in self._query_scoped_by_mtype("genre_link", "genre_id, media_id, media_type", genre_scope):
+                existing_genre_links.add((r["genre_id"], r["media_id"], r["media_type"]))
 
         studio_cache = {}
         existing_studio_links = set()
-        if "studio" in tables and "studio_link" in tables:
+        studio_scope = _collect_mtype_ids(lambda c: bool(c.studios))
+        if studio_scope and "studio" in tables and "studio_link" in tables:
             for r in self.adapter.query("SELECT studio_id, name FROM studio"):
                 if r.get("name"):
                     studio_cache[_norm_lookup_key(r["name"])] = r["studio_id"]
-            if any(ch.studios for ch in changes):
-                for r in self.adapter.query("SELECT studio_id, media_id, media_type FROM studio_link"):
-                    existing_studio_links.add((r["studio_id"], r["media_id"], r["media_type"]))
+            for r in self._query_scoped_by_mtype("studio_link", "studio_id, media_id, media_type", studio_scope):
+                existing_studio_links.add((r["studio_id"], r["media_id"], r["media_type"]))
 
         country_cache = {}
         existing_country_links = set()
-        if "country" in tables and "country_link" in tables and any(ch.countries for ch in changes):
+        country_scope = _collect_mtype_ids(lambda c: bool(c.countries))
+        if country_scope and "country" in tables and "country_link" in tables:
             for r in self.adapter.query("SELECT country_id, name FROM country"):
                 if r.get("name"):
                     country_cache[_norm_lookup_key(r["name"])] = r["country_id"]
-            for r in self.adapter.query("SELECT country_id, media_id, media_type FROM country_link"):
+            for r in self._query_scoped_by_mtype("country_link", "country_id, media_id, media_type", country_scope):
                 existing_country_links.add((r["country_id"], r["media_id"], r["media_type"]))
+
+        tag_cache = {}
+        existing_tag_links = set()
+        tag_scope = _collect_mtype_ids(lambda c: bool(c.tags))
+        if tag_scope and "tag" in tables and "tag_link" in tables:
+            for r in self.adapter.query("SELECT tag_id, name FROM tag"):
+                if r.get("name"):
+                    tag_cache[_norm_lookup_key(r["name"])] = r["tag_id"]
+            for r in self._query_scoped_by_mtype("tag_link", "tag_id, media_id, media_type", tag_scope):
+                existing_tag_links.add((r["tag_id"], r["media_id"], r["media_type"]))
 
         actor_cache = {}
         existing_actor_links = set()
         existing_director_links = set()
         existing_writer_links = set()
-        need_people = any((ch.cast or ch.directors or ch.writers) for ch in changes)
+        cast_scope = _collect_mtype_ids(lambda c: bool(c.cast))
+        dir_scope = _collect_mtype_ids(lambda c: bool(c.directors))
+        wri_scope = _collect_mtype_ids(lambda c: bool(c.writers))
+        need_people = bool(cast_scope or dir_scope or wri_scope)
         if "actor" in tables and need_people:
             for r in self.adapter.query("SELECT actor_id, name FROM actor"):
                 if r.get("name"):
                     actor_cache[_norm_lookup_key(r["name"])] = r["actor_id"]
-            if "actor_link" in tables and any(ch.cast for ch in changes):
-                for r in self.adapter.query("SELECT actor_id, media_id, media_type FROM actor_link"):
+            if "actor_link" in tables and cast_scope:
+                for r in self._query_scoped_by_mtype("actor_link", "actor_id, media_id, media_type", cast_scope):
                     existing_actor_links.add((r["actor_id"], r["media_id"], r["media_type"]))
-            if "director_link" in tables and any(ch.directors for ch in changes):
-                for r in self.adapter.query("SELECT actor_id, media_id, media_type FROM director_link"):
+            if "director_link" in tables and dir_scope:
+                for r in self._query_scoped_by_mtype("director_link", "actor_id, media_id, media_type", dir_scope):
                     existing_director_links.add((r["actor_id"], r["media_id"], r["media_type"]))
-            if "writer_link" in tables and any(ch.writers for ch in changes):
-                for r in self.adapter.query("SELECT actor_id, media_id, media_type FROM writer_link"):
+            if "writer_link" in tables and wri_scope:
+                for r in self._query_scoped_by_mtype("writer_link", "actor_id, media_id, media_type", wri_scope):
                     existing_writer_links.add((r["actor_id"], r["media_id"], r["media_type"]))
 
         existing_art_urls = {}
-        if "art" in tables and any((ch.art or (ch.assign_set and ch.assign_set.get("art"))) for ch in changes):
-            for r in self.adapter.query("SELECT media_id, media_type, type, url FROM art"):
+        art_scope = _collect_mtype_ids(lambda c: bool(c.art))
+        for ch in changes:
+            if ch.assign_set and ch.assign_set.get("art") and ch.assign_set.get("existing_id"):
+                art_scope.setdefault("set", set()).add(int(ch.assign_set["existing_id"]))
+        if "art" in tables and art_scope:
+            for r in self._query_scoped_by_mtype("art", "media_id, media_type, type, url", art_scope):
                 existing_art_urls[(
                     _safe_int(r.get("media_id"), 0),
                     (r.get("media_type") or "").strip().lower(),
@@ -2226,12 +2628,18 @@ class MetadataUpdater:
         existing_uniqueids = set()
         max_uniqueid_pk = 0
         uid_cols = set()
-        if "uniqueid" in tables and any(ch.uniqueids for ch in changes):
+        uid_scope = {}
+        for ch in changes:
+            for umid, umtype, _ut, _uv in (ch.uniqueids or []):
+                if umid is not None and umtype:
+                    uid_scope.setdefault(umtype, set()).add(int(umid))
+        if "uniqueid" in tables and uid_scope:
             uid_cols = self._get_table_columns("uniqueid")
-            for r in self.adapter.query("SELECT uniqueid_id, media_id, media_type, type FROM uniqueid"):
-                pk = _safe_int(r.get("uniqueid_id"), 0)
-                if pk > max_uniqueid_pk:
-                    max_uniqueid_pk = pk
+            if "uniqueid_id" in uid_cols:
+                mrow = self.adapter.query("SELECT COALESCE(MAX(uniqueid_id), 0) AS m FROM uniqueid")
+                if mrow:
+                    max_uniqueid_pk = _safe_int(mrow[0].get("m"), 0)
+            for r in self._query_scoped_by_mtype("uniqueid", "media_id, media_type, type", uid_scope):
                 existing_uniqueids.add((
                     _safe_int(r.get("media_id"), 0),
                     (r.get("media_type") or "").strip().lower(),
@@ -2277,6 +2685,7 @@ class MetadataUpdater:
         genre_link_batch = []
         studio_link_batch = []
         country_link_batch = []
+        tag_link_batch = []
         actor_link_batch = []
         director_link_batch = []
         writer_link_batch = []
@@ -2377,6 +2786,17 @@ class MetadataUpdater:
                         if lkey not in existing_country_links:
                             country_link_batch.append(lkey)
                             existing_country_links.add(lkey)
+
+                if ch.tags and "tag" in tables and "tag_link" in tables:
+                    for tname in ch.tags:
+                        tid = _get_or_insert_entity(
+                            tag_cache, "tag", "tag_id",
+                            "INSERT INTO tag (name) VALUES (%s)", (tname,), tname
+                        )
+                        lkey = (tid, ch.id_val, ch.media_type)
+                        if lkey not in existing_tag_links:
+                            tag_link_batch.append(lkey)
+                            existing_tag_links.add(lkey)
 
                 if ch.cast and "actor" in tables and "actor_link" in tables:
                     for act in ch.cast:
@@ -2495,6 +2915,8 @@ class MetadataUpdater:
                     extras.append("writers({})".format(len(ch.writers)))
                 if ch.countries:
                     extras.append("countries({})".format(len(ch.countries)))
+                if ch.tags:
+                    extras.append("tags({})".format(len(ch.tags)))
                 if ch.art:
                     extras.append("art({})".format(", ".join(sorted(ch.art.keys()))))
                 if ch.uniqueids:
@@ -2529,6 +2951,11 @@ class MetadataUpdater:
                 self.adapter.executemany(
                     "INSERT INTO country_link (country_id, media_id, media_type) VALUES (%s, %s, %s)",
                     country_link_batch
+                )
+            if tag_link_batch:
+                self.adapter.executemany(
+                    "INSERT INTO tag_link (tag_id, media_id, media_type) VALUES (%s, %s, %s)",
+                    tag_link_batch
                 )
             if actor_link_batch:
                 self.adapter.executemany(

@@ -17,7 +17,9 @@ from lib.kodi_compat import (
 from lib.config import AddonSettings, resolve_database_config, resolve_target_database_configs
 from lib.db_adapter import get_adapter_for_config, list_mysql_video_databases
 from lib.backup_manager import BackupManager
-from lib.version_updater import VersionUpdater, find_normalizable_labels, apply_label_normalization
+from lib.version_updater import (
+    VersionUpdater, find_normalizable_labels, apply_label_normalization, reset_version_scan_cache
+)
 from lib.default_version_manager import (
     get_multiversion_items, swap_default_version,
     AUTO_DEFAULT_RULES, preview_auto_default_versions, apply_auto_default_versions
@@ -27,9 +29,15 @@ from lib.duplicate_grouper import (
     find_duplicate_episodes, group_duplicate_episodes,
     find_orphaned_videoversions, clean_orphaned_videoversions
 )
-from lib.artwork_health import scan_broken_artwork, repair_broken_artwork
+from lib.artwork_health import (
+    scan_broken_artwork, repair_broken_artwork, sync_artwork_repairs_to_secondary
+)
 from lib.custom_mappings import get_raw_custom_mappings, save_custom_mappings
-from lib.metadata_updater import MetadataUpdater
+from lib.metadata_updater import (
+    MetadataUpdater, get_metadata_scan_cache_stats, reset_metadata_scan_cache
+)
+from lib.audit_manager import FieldLockManager, AuditManager
+from lib.nfo_exporter import export_library_nfos
 from lib.diagnostics import build_diagnostics_report
 from lib.path_filter import load_saved_excluded_paths, save_excluded_paths
 from lib.run_logger import build_summary_lines, write_run_log, get_log_dir
@@ -413,9 +421,36 @@ def run_manage_default_versions():
         adapter.close()
 
 
+def _sync_extra_normalize_schemas(settings, extra_configs):
+    synced_msgs = []
+    for cfg in extra_configs:
+        sec_adapter = None
+        try:
+            sec_adapter = get_adapter_for_config(cfg)
+            sec_adapter.connect()
+            db_lbl = sec_adapter.get_display_name()
+            sec_map = find_normalizable_labels(sec_adapter)
+            if sec_map:
+                upd_rows, rem_types, _ = apply_label_normalization(
+                    sec_adapter, sec_map, retention=settings.backup_retention
+                )
+                synced_msgs.append("{}: {} row(s) normalized, {} orphan type(s) removed".format(db_lbl, upd_rows, rem_types))
+            else:
+                synced_msgs.append("{}: already normalized".format(db_lbl))
+        except Exception as e:
+            log("Secondary schema normalize sync error on {}: {}".format(cfg, e), "warning")
+            synced_msgs.append("{}: error ({})".format(cfg.name, e))
+        finally:
+            if sec_adapter:
+                sec_adapter.close()
+    return synced_msgs
+
+
 def run_normalize_db_labels():
     settings = AddonSettings()
-    config = resolve_database_config(settings)
+    configs = resolve_target_database_configs(settings)
+    config = configs[0]
+    extra_configs = configs[1:]
     log("Resolving DB for normalizing version labels: {}".format(config))
 
     try:
@@ -430,9 +465,14 @@ def run_normalize_db_labels():
     try:
         mappings = find_normalizable_labels(adapter)
         if not mappings:
+            extra_note = ""
+            if extra_configs:
+                extra_res = _sync_extra_normalize_schemas(settings, extra_configs)
+                if extra_res:
+                    extra_note = "\n\nSecondary schemas:\n" + "\n".join(extra_res)
             show_ok_dialog(
                 "Normalize Version Labels",
-                "All version labels in {} are already normalized!".format(db_label)
+                "All version labels in {} are already normalized!{}".format(db_label, extra_note)
             )
             return
 
@@ -467,6 +507,7 @@ def run_normalize_db_labels():
         updated_rows, removed_types, backup_info = apply_label_normalization(
             adapter, mappings, retention=settings.backup_retention
         )
+        extra_msgs = _sync_extra_normalize_schemas(settings, extra_configs) if extra_configs else []
 
         report_lines = [
             "=== Normalize Version Labels: Complete ===",
@@ -474,12 +515,16 @@ def run_normalize_db_labels():
             "Rows updated: {}".format(updated_rows),
             "Orphaned custom types removed: {}".format(removed_types),
             "Backup: {}".format(backup_info.label if backup_info else "None"),
+        ]
+        if extra_msgs:
+            report_lines.append("Secondary schemas: " + "; ".join(extra_msgs))
+        report_lines.extend([
             "--------------------------------------------------",
             ""
         ] + [
             u"• '{}' -> '{}' ({} item(s))".format(old_name, target_name, cnt)
             for _oid, old_name, target_name, cnt in mappings
-        ]
+        ])
         log_path = write_run_log(report_lines)
         if log_path:
             report_lines.insert(5, "Log file: {}".format(log_path))
@@ -494,6 +539,32 @@ def run_normalize_db_labels():
         show_ok_dialog("Normalization Failed", "An error occurred while normalizing labels:\n{}".format(e))
     finally:
         adapter.close()
+
+
+def _sync_extra_auto_default_schemas(settings, extra_configs, rule_key, media_scope):
+    synced_msgs = []
+    for cfg in extra_configs:
+        sec_adapter = None
+        try:
+            sec_adapter = get_adapter_for_config(cfg)
+            sec_adapter.connect()
+            db_lbl = sec_adapter.get_display_name()
+            swapped_cnt, _ = apply_auto_default_versions(
+                sec_adapter,
+                rule=rule_key,
+                media_type=media_scope,
+                sync_watched=settings.sync_watched_on_swap,
+                retention=settings.backup_retention,
+                settings=settings
+            )
+            synced_msgs.append("{}: {} swapped".format(db_lbl, swapped_cnt))
+        except Exception as e:
+            log("Secondary schema auto-default sync error on {}: {}".format(cfg, e), "warning")
+            synced_msgs.append("{}: error ({})".format(cfg.name, e))
+        finally:
+            if sec_adapter:
+                sec_adapter.close()
+    return synced_msgs
 
 
 def run_auto_default_versions():
@@ -521,7 +592,9 @@ def run_auto_default_versions():
         return
     media_scope, scope_label = scope_opts[s_idx]
 
-    config = resolve_database_config(settings)
+    configs = resolve_target_database_configs(settings)
+    config = configs[0]
+    extra_configs = configs[1:]
     try:
         adapter = get_adapter_for_config(config)
         adapter.connect()
@@ -536,10 +609,15 @@ def run_auto_default_versions():
             adapter, rule=rule_key, media_type=media_scope, settings=settings
         )
         if not planned:
+            extra_note = ""
+            if extra_configs:
+                extra_res = _sync_extra_auto_default_schemas(settings, extra_configs, rule_key, media_scope)
+                if extra_res:
+                    extra_note = "\n\nSecondary schemas:\n" + "\n".join(extra_res)
             show_ok_dialog(
                 "Auto-Select Default Versions",
-                "All multi-version items in {} [{}] already match '{}'!".format(
-                    db_label, scope_label, rule_label
+                "All multi-version items in {} [{}] already match '{}'!{}".format(
+                    db_label, scope_label, rule_label, extra_note
                 )
             )
             return
@@ -587,15 +665,23 @@ def run_auto_default_versions():
             settings=settings,
             planned=planned
         )
+        extra_msgs = (
+            _sync_extra_auto_default_schemas(settings, extra_configs, rule_key, media_scope)
+            if extra_configs else []
+        )
         report_lines = [
             "=== Auto-Select Default Versions: Complete ===",
             "Database: {}".format(db_label),
             "Rule: {}".format(rule_label),
             "Defaults swapped: {}".format(swapped_cnt),
             "Backup: {}".format(backup_info.label if backup_info else "None"),
+        ]
+        if extra_msgs:
+            report_lines.append("Secondary schemas: " + "; ".join(extra_msgs))
+        report_lines.extend([
             "--------------------------------------------------",
             ""
-        ] + preview_lines[7:]
+        ] + preview_lines[7:])
         log_path = write_run_log(report_lines)
         if log_path:
             report_lines.insert(5, "Log file: {}".format(log_path))
@@ -610,6 +696,37 @@ def run_auto_default_versions():
         show_ok_dialog("Update Failed", "Could not auto-select default versions:\n{}".format(e))
     finally:
         adapter.close()
+
+
+def _sync_extra_duplicates_schemas(settings, extra_configs, mode_key):
+    synced_msgs = []
+    for cfg in extra_configs:
+        sec_adapter = None
+        try:
+            sec_adapter = get_adapter_for_config(cfg)
+            sec_adapter.connect()
+            db_lbl = sec_adapter.get_display_name()
+            mm = em = oc = 0
+            if mode_key in ("movies", "all"):
+                mg = find_duplicate_movies(sec_adapter, settings=settings)
+                if mg:
+                    mm, _, _ = group_duplicate_movies(sec_adapter, mg, retention=settings.backup_retention)
+            if mode_key in ("episodes", "all"):
+                eg = find_duplicate_episodes(sec_adapter, settings=settings)
+                if eg:
+                    em, _, _ = group_duplicate_episodes(sec_adapter, eg, retention=settings.backup_retention)
+            if mode_key in ("orphans", "all"):
+                orps = find_orphaned_videoversions(sec_adapter)
+                if orps:
+                    oc, _ = clean_orphaned_videoversions(sec_adapter, orps, retention=settings.backup_retention)
+            synced_msgs.append("{}: {}M/{}E merged, {} orphans cleaned".format(db_lbl, mm, em, oc))
+        except Exception as e:
+            log("Secondary schema duplicates sync error on {}: {}".format(cfg, e), "warning")
+            synced_msgs.append("{}: error ({})".format(cfg.name, e))
+        finally:
+            if sec_adapter:
+                sec_adapter.close()
+    return synced_msgs
 
 
 def run_group_duplicates():
@@ -628,7 +745,9 @@ def run_group_duplicates():
         return
     mode_key, mode_lbl = mode_opts[m_idx]
 
-    config = resolve_database_config(settings)
+    configs = resolve_target_database_configs(settings)
+    config = configs[0]
+    extra_configs = configs[1:]
     log("Resolving DB for {}: {}".format(mode_lbl, config))
 
     try:
@@ -646,9 +765,16 @@ def run_group_duplicates():
         orphans = find_orphaned_videoversions(adapter) if mode_key in ("orphans", "all") else []
 
         if not movie_groups and not ep_groups and not orphans:
+            extra_note = ""
+            if extra_configs:
+                extra_res = _sync_extra_duplicates_schemas(settings, extra_configs, mode_key)
+                if extra_res:
+                    extra_note = "\n\nSecondary schemas:\n" + "\n".join(extra_res)
             show_ok_dialog(
                 "No Issues Found",
-                "No duplicate entries or orphaned version links found in {} [{}]!".format(db_label, mode_lbl)
+                "No duplicate entries or orphaned version links found in {} [{}]!{}".format(
+                    db_label, mode_lbl, extra_note
+                )
             )
             return
 
@@ -717,6 +843,11 @@ def run_group_duplicates():
                 if b3:
                     bak_labels.append(b3.label)
 
+        extra_msgs = (
+            _sync_extra_duplicates_schemas(settings, extra_configs, mode_key)
+            if extra_configs else []
+        )
+
         report_lines = [
             "=== Group Duplicates & Clean Orphans: Complete ===",
             "Database: {}".format(db_label),
@@ -724,9 +855,13 @@ def run_group_duplicates():
             "Episode groups merged: {}".format(e_merged),
             "Orphaned version rows deleted: {}".format(o_cleaned),
             "Backup(s): {}".format(", ".join(bak_labels) if bak_labels else "None"),
+        ]
+        if extra_msgs:
+            report_lines.append("Secondary schemas: " + "; ".join(extra_msgs))
+        report_lines.extend([
             "--------------------------------------------------",
             ""
-        ] + preview_lines[6:]
+        ] + preview_lines[6:])
         log_path = write_run_log(report_lines)
         if log_path:
             report_lines.insert(6, "Log file: {}".format(log_path))
@@ -1130,9 +1265,48 @@ def run_manage_excluded_paths():
                 show_notification("Metadata Updatarr", "Excluded: {}".format(chosen))
 
 
+def _sync_extra_artwork_schemas(settings, extra_configs, broken_items, remove_dead):
+    synced_msgs = []
+    for cfg in extra_configs:
+        sec_adapter = None
+        try:
+            sec_adapter = get_adapter_for_config(cfg)
+            sec_adapter.connect()
+            db_lbl = sec_adapter.get_display_name()
+            rep, rem = sync_artwork_repairs_to_secondary(
+                sec_adapter,
+                broken_items=broken_items,
+                remove_unresolvable=remove_dead,
+                retention=settings.backup_retention
+            )
+            synced_msgs.append("{}: {} replaced, {} removed".format(db_lbl, rep, rem))
+        except Exception as e:
+            log("Secondary schema artwork sync error on {}: {}".format(cfg, e), "warning")
+            synced_msgs.append("{}: error ({})".format(cfg.name, e))
+        finally:
+            if sec_adapter:
+                sec_adapter.close()
+    return synced_msgs
+
+
 def run_repair_broken_artwork():
     settings = AddonSettings()
-    config = resolve_database_config(settings)
+    scan_modes = [
+        (True, False, "Remote HTTP/HTTPS Artwork URLs Only (404/410)"),
+        (False, True, "Local / SMB Artwork Files Only (Missing Files)"),
+        (True, True, "Both Remote URLs & Local / SMB Artwork Files"),
+    ]
+    sm_idx = show_select_dialog(
+        "Select Artwork Health Scan Mode",
+        [lbl for _, _, lbl in scan_modes]
+    )
+    if sm_idx < 0 or sm_idx >= len(scan_modes):
+        return
+    inc_remote, inc_local, mode_lbl = scan_modes[sm_idx]
+
+    configs = resolve_target_database_configs(settings)
+    config = configs[0]
+    extra_configs = configs[1:]
     try:
         adapter = get_adapter_for_config(config)
         adapter.connect()
@@ -1142,7 +1316,7 @@ def run_repair_broken_artwork():
         return
 
     db_label = adapter.get_display_name()
-    progress = ProgressDialog("Metadata Updatarr", "Scanning remote artwork URLs in {}...".format(db_label))
+    progress = ProgressDialog("Metadata Updatarr", "Scanning artwork in {}...".format(db_label))
 
     def on_art_progress(cur, tot, msg):
         pct = (float(cur) / float(tot)) * 100 if tot > 0 else 0
@@ -1151,15 +1325,19 @@ def run_repair_broken_artwork():
 
     try:
         broken_items, checked_urls = scan_broken_artwork(
-            adapter, settings=settings, progress_callback=on_art_progress
+            adapter,
+            settings=settings,
+            progress_callback=on_art_progress,
+            include_remote=inc_remote,
+            include_local=inc_local
         )
         progress.close()
 
         if not broken_items:
             show_ok_dialog(
                 "Artwork Health Check",
-                "Checked {} unique remote artwork URL(s) in {}:\nNo broken (404/410) artwork links found!".format(
-                    checked_urls, db_label
+                "Checked {} artwork reference(s) in {} [{}]:\nNo broken artwork links found!".format(
+                    checked_urls, db_label, mode_lbl
                 )
             )
             return
@@ -1168,21 +1346,23 @@ def run_repair_broken_artwork():
         unresolvable = [it for it in broken_items if not it.get("new_url")]
 
         preview_lines = [
-            "=== Broken Artwork (404/410) Scan: {} ===".format(db_label),
-            "Unique remote URLs checked: {}".format(checked_urls),
+            "=== Broken Artwork Scan: {} ===".format(db_label),
+            "Mode: {}".format(mode_lbl),
+            "Artwork entries checked: {}".format(checked_urls),
             "Broken artwork entries found: {}".format(len(broken_items)),
             "Live replacements found: {}".format(len(resolvable)),
-            "Unresolvable dead links: {}".format(len(unresolvable)),
+            "Unresolvable broken links: {}".format(len(unresolvable)),
             "--------------------------------------------------",
             ""
         ]
         for it in broken_items:
-            status_str = "HTTP {}".format(it["status_code"])
+            code = it["status_code"]
+            status_str = "Missing File" if code == "MISSING_FILE" else "HTTP {}".format(code)
             if it.get("new_url"):
                 fix_str = "Replace via {} -> {}".format(it["source"], it["new_url"])
             else:
                 fix_str = "No replacement found"
-            preview_lines.append(u"- [{}] {} ({}) [{}]\n  Dead: {}\n  Action: {}\n".format(
+            preview_lines.append(u"- [{}] {} ({}) [{}]\n  Broken: {}\n  Action: {}\n".format(
                 it["media_type"], it["label"], it["art_type"], status_str, it["dead_url"], fix_str
             ))
 
@@ -1216,6 +1396,10 @@ def run_repair_broken_artwork():
             remove_unresolvable=remove_dead,
             retention=settings.backup_retention
         )
+        extra_msgs = (
+            _sync_extra_artwork_schemas(settings, extra_configs, broken_items, remove_dead)
+            if extra_configs else []
+        )
 
         report_lines = [
             "=== Broken Artwork Repair Summary ===",
@@ -1223,9 +1407,13 @@ def run_repair_broken_artwork():
             "Artwork links replaced: {}".format(replaced_cnt),
             "Dead links removed: {}".format(removed_cnt),
             "Backup: {}".format(backup_info.label if backup_info else "None"),
+        ]
+        if extra_msgs:
+            report_lines.append("Secondary schemas: " + "; ".join(extra_msgs))
+        report_lines.extend([
             "--------------------------------------------------",
             ""
-        ] + preview_lines[7:]
+        ] + preview_lines[8:])
         log_path = write_run_log(report_lines)
         if log_path:
             report_lines.insert(5, "Log file: {}".format(log_path))
@@ -1242,6 +1430,320 @@ def run_repair_broken_artwork():
         progress.close()
         log("Error scanning/repairing broken artwork: {}".format(e), "error")
         show_ok_dialog("Artwork Repair Error", "An error occurred:\n{}".format(e))
+    finally:
+        adapter.close()
+
+
+def _resolve_item_title(adapter, tables, media_type, media_id):
+    try:
+        if media_type == "movie" and "movie" in tables:
+            r = adapter.query("SELECT c00 FROM movie WHERE idMovie = %s", (media_id,))
+            if r and r[0].get("c00"):
+                return r[0]["c00"]
+        elif media_type == "tvshow" and "tvshow" in tables:
+            r = adapter.query("SELECT c00 FROM tvshow WHERE idShow = %s", (media_id,))
+            if r and r[0].get("c00"):
+                return r[0]["c00"]
+        elif media_type == "episode" and "episode" in tables:
+            r = adapter.query("SELECT c00, c12, c13 FROM episode WHERE idEpisode = %s", (media_id,))
+            if r:
+                return u"S{}E{} - {}".format(r[0].get("c12") or "0", r[0].get("c13") or "0", r[0].get("c00") or "Episode")
+        elif media_type == "season" and "seasons" in tables:
+            r = adapter.query("SELECT season, name FROM seasons WHERE idSeason = %s", (media_id,))
+            if r:
+                return r[0].get("name") or "Season {}".format(r[0].get("season"))
+        elif media_type == "set" and "sets" in tables:
+            r = adapter.query("SELECT strSet FROM sets WHERE idSet = %s", (media_id,))
+            if r and r[0].get("strSet"):
+                return r[0]["strSet"]
+    except Exception:
+        pass
+    return "{} #{}".format(media_type, media_id)
+
+
+def run_manage_locks_and_audit():
+    settings = AddonSettings()
+    config = resolve_database_config(settings)
+    try:
+        adapter = get_adapter_for_config(config)
+        adapter.connect()
+    except Exception as e:
+        log("Locks/audit DB connection failed: {}".format(e), "error")
+        show_ok_dialog("Connection Error", "Could not connect to database:\n{}".format(e))
+        return
+
+    db_label = adapter.get_display_name()
+    tables = set(adapter.get_tables())
+    try:
+        lock_mgr = FieldLockManager(db_label)
+        audit_mgr = AuditManager(db_label)
+
+        while True:
+            locked_items = lock_mgr.list_all_locks()
+            recent_audits = audit_mgr.list_recent_audits(limit=50)
+            top_opts = [
+                "Manage Locked Items ({} locked)".format(len(locked_items)),
+                "Browse Recent Audit History ({} shown)".format(len(recent_audits)),
+            ]
+            if locked_items:
+                top_opts.append("Bulk Unlock ALL Items ({})".format(len(locked_items)))
+            if recent_audits:
+                top_opts.append("Clear Audit History for {}".format(db_label))
+
+            top_idx = show_select_dialog("Locked Items & Audit History ({})".format(db_label), top_opts)
+            if top_idx < 0:
+                break
+
+            if top_idx == 0:
+                if not locked_items:
+                    show_ok_dialog("Locked Items", "No items are currently locked in {}.".format(db_label))
+                    continue
+                while True:
+                    locked_items = lock_mgr.list_all_locks()
+                    if not locked_items:
+                        break
+                    l_opts = ["Unlock ALL {} Item(s)".format(len(locked_items))]
+                    for mt, mid, flds in locked_items:
+                        lbl = _resolve_item_title(adapter, tables, mt, mid)
+                        f_str = "ENTIRE ITEM" if "*" in flds else ", ".join(flds)
+                        l_opts.append(u"[{}] {} ({})".format(mt, lbl, f_str))
+                    l_idx = show_select_dialog("Select Locked Item to Unlock", l_opts)
+                    if l_idx < 0:
+                        break
+                    if l_idx == 0:
+                        if show_yesno_dialog("Bulk Unlock", "Unlock all {} locked item(s)?".format(len(locked_items))):
+                            cleared = lock_mgr.clear_all_locks()
+                            show_notification("Metadata Updatarr", "Unlocked {} item(s)".format(cleared))
+                            break
+                    else:
+                        mt, mid, flds = locked_items[l_idx - 1]
+                        lbl = _resolve_item_title(adapter, tables, mt, mid)
+                        if show_yesno_dialog("Unlock Item", u"Unlock all locked fields for:\n[{}] {}?".format(mt, lbl)):
+                            lock_mgr.unlock_fields(mt, mid, None)
+                            show_notification("Metadata Updatarr", u"Unlocked {}".format(lbl))
+
+            elif top_idx == 1:
+                if not recent_audits:
+                    show_ok_dialog("Audit History", "No metadata audit history recorded yet for {}.".format(db_label))
+                    continue
+                while True:
+                    a_opts = []
+                    for _key, entry in recent_audits:
+                        a_opts.append(u"{} | [{}] {} ({})".format(
+                            entry.get("updated_at") or "?",
+                            entry.get("target_table") or "?",
+                            entry.get("label") or "Item",
+                            entry.get("source") or "?"
+                        ))
+                    a_idx = show_select_dialog("Recent Metadata Audit History", a_opts)
+                    if a_idx < 0 or a_idx >= len(recent_audits):
+                        break
+                    item_key, entry = recent_audits[a_idx]
+                    lines = [
+                        u"=== Audit Entry: {} ===".format(entry.get("label") or item_key),
+                        "Key: {} | Table: {}".format(item_key, entry.get("target_table") or ""),
+                        "Updated: {}".format(entry.get("updated_at") or ""),
+                        "Source(s): {}".format(entry.get("source") or ""),
+                        "--------------------------------------------------",
+                        ""
+                    ]
+                    for col, info in (entry.get("fields") or {}).items():
+                        lines.append(u"- {} [{}] ({}):".format(info.get("friendly") or col, col, info.get("source") or ""))
+                        lines.append(u"  Old: {}".format(info.get("old") or "(empty)"))
+                        lines.append(u"  New: {}".format(info.get("new") or "(empty)"))
+                        lines.append("")
+                    extras = entry.get("extras") or []
+                    if extras:
+                        lines.append("Linked records / repairs: " + ", ".join(extras))
+                    show_text_dialog("Audit Entry Details", "\n".join(lines))
+
+            elif locked_items and top_idx == 2:
+                if show_yesno_dialog("Bulk Unlock", "Remove ALL {} item locks for {}?".format(len(locked_items), db_label)):
+                    cleared = lock_mgr.clear_all_locks()
+                    show_notification("Metadata Updatarr", "Unlocked {} item(s)".format(cleared))
+
+            else:
+                if show_yesno_dialog("Clear Audit History", "Clear all audit history for {}? (Locks are preserved)".format(db_label)):
+                    cleared = audit_mgr.clear_audit_history()
+                    show_notification("Metadata Updatarr", "Cleared {} audit record(s)".format(cleared))
+    finally:
+        adapter.close()
+
+
+def run_reset_scan_caches():
+    settings = AddonSettings()
+    config = resolve_database_config(settings)
+    db_label = None
+    try:
+        adapter = get_adapter_for_config(config)
+        adapter.connect()
+        db_label = adapter.get_display_name()
+        adapter.close()
+    except Exception:
+        db_label = config.name
+
+    stats = get_metadata_scan_cache_stats(db_label)
+    options = [
+        "Reset Metadata Retry Backoff Queue Only ({} waiting item(s))".format(stats["retry_queue"]),
+        "Reset Metadata Incremental Scan Cache ({} tracked item(s))".format(stats["total_tracked"]),
+        "Reset Video Versions Incremental Scan Cache ({})".format(db_label),
+        "Reset ALL Scan & Retry Caches (All Databases)",
+        "Cancel"
+    ]
+    idx = show_select_dialog("Reset Scan & Retry Cache", options)
+    if idx < 0 or idx >= 4:
+        return
+
+    if idx == 0:
+        n = reset_metadata_scan_cache(db_key=db_label, retry_queue_only=True)
+        show_ok_dialog("Retry Cache Cleared", "Cleared {} item(s) from the metadata retry backoff queue.\nThey will be retried on the next scan.".format(n))
+    elif idx == 1:
+        n = reset_metadata_scan_cache(db_key=db_label, retry_queue_only=False)
+        show_ok_dialog("Metadata Cache Cleared", "Cleared {} cached metadata scan entry(s) for {}.".format(n, db_label))
+    elif idx == 2:
+        n = reset_version_scan_cache(db_key=db_label)
+        show_ok_dialog("Versions Cache Cleared", "Cleared {} cached version file ID(s) for {}.".format(n, db_label))
+    elif idx == 3:
+        if show_yesno_dialog("Reset All Caches", "Reset BOTH Video Versions and Missing Metadata scan/retry caches for ALL databases?"):
+            n1 = reset_metadata_scan_cache(db_key=None, retry_queue_only=False)
+            n2 = reset_version_scan_cache(db_key=None)
+            show_ok_dialog("All Caches Cleared", "Cleared {} metadata entries and {} version entries.".format(n1, n2))
+
+
+def run_export_nfos():
+    settings = AddonSettings()
+    scope_opts = [
+        ("audited", "Items Enriched by Metadata Updatarr (Audited History - Fast)"),
+        ("movies", "All Movies in Library"),
+        ("tvshows", "All TV Shows in Library (tvshow.nfo)"),
+        ("episodes", "All TV Episodes in Library"),
+    ]
+    s_idx = show_select_dialog("Select Scope for Sidecar .nfo Export", [lbl for _, lbl in scope_opts])
+    if s_idx < 0 or s_idx >= len(scope_opts):
+        return
+    scope_key, scope_lbl = scope_opts[s_idx]
+
+    mode_opts = [
+        (False, "Fill Missing Tags in .nfo Only (Preserves Existing Tags - Recommended)"),
+        (True, "Overwrite Metadata Tags in .nfo from Kodi DB (Preserves Custom Tags)"),
+    ]
+    m_idx = show_select_dialog("Select .nfo Write Mode", [lbl for _, lbl in mode_opts])
+    if m_idx < 0 or m_idx >= len(mode_opts):
+        return
+    overwrite_tags, mode_lbl = mode_opts[m_idx]
+
+    config = resolve_database_config(settings)
+    try:
+        adapter = get_adapter_for_config(config)
+        adapter.connect()
+    except Exception as e:
+        log("NFO export DB connection failed: {}".format(e), "error")
+        show_ok_dialog("Connection Error", "Could not connect to database:\n{}".format(e))
+        return
+
+    db_label = adapter.get_display_name()
+    progress = ProgressDialog("Metadata Updatarr", "Previewing sidecar .nfo export [{}]...".format(scope_key))
+    w_prog = None
+
+    def on_prog(cur, tot, lbl):
+        pct = (float(cur) / float(tot)) * 100 if tot > 0 else 0
+        progress.update(pct, "Checking .nfo files ({}/{})...".format(cur, tot), lbl)
+        return not progress.is_canceled()
+
+    try:
+        preview_results, total_checked = export_library_nfos(
+            adapter,
+            settings=settings,
+            scope=scope_key,
+            overwrite_existing_tags=overwrite_tags,
+            dry_run=True,
+            progress_callback=on_prog
+        )
+        progress.close()
+
+        writable = [r for r in preview_results if r["status"] == "written"]
+        if not writable:
+            show_ok_dialog(
+                "Sidecar .nfo Export",
+                "Checked {} item(s) [{}]:\nAll sidecar .nfo files are already up to date!".format(
+                    total_checked, scope_lbl
+                )
+            )
+            return
+
+        preview_lines = [
+            "=== Sidecar .nfo Export Preview: {} ===".format(db_label),
+            "Scope: {}".format(scope_lbl),
+            "Mode: {}".format(mode_lbl),
+            "Items checked: {} | .nfo files to update/create: {}".format(total_checked, len(writable)),
+            "--------------------------------------------------",
+            ""
+        ]
+        for r in writable[:100]:
+            preview_lines.append(u"- [{}] {}\n  File: {}\n  Tags: {}\n".format(
+                r.get("media_type", ""), r.get("label", ""), r["path"], ", ".join(r["fields_written"])
+            ))
+        if len(writable) > 100:
+            preview_lines.append("... and {} more .nfo files.".format(len(writable) - 100))
+
+        show_text_dialog("Sidecar .nfo Export Preview", "\n".join(preview_lines))
+        if is_kodi():
+            import xbmc
+            xbmc.sleep(200)
+
+        c_idx = show_select_dialog(
+            "Write {} Sidecar .nfo File(s)?".format(len(writable)),
+            [
+                "Write {} Sidecar .nfo File(s) Now".format(len(writable)),
+                "Cancel"
+            ]
+        )
+        if c_idx != 0:
+            return
+
+        w_prog = ProgressDialog("Metadata Updatarr", "Writing sidecar .nfo files...")
+
+        def on_write_prog(cur, tot, lbl):
+            pct = (float(cur) / float(tot)) * 100 if tot > 0 else 0
+            w_prog.update(pct, "Writing .nfo files ({}/{})...".format(cur, tot), lbl)
+            return not w_prog.is_canceled()
+
+        write_results, _ = export_library_nfos(
+            adapter,
+            settings=settings,
+            scope=scope_key,
+            overwrite_existing_tags=overwrite_tags,
+            dry_run=False,
+            progress_callback=on_write_prog
+        )
+        w_prog.close()
+
+        ok_written = [r for r in write_results if r["status"] == "written"]
+        errored = [r for r in write_results if r["status"] == "error"]
+        report_lines = [
+            "=== Sidecar .nfo Export Complete ===",
+            "Database: {}".format(db_label),
+            "Scope: {}".format(scope_lbl),
+            "Files written: {} | Errors: {}".format(len(ok_written), len(errored)),
+            "--------------------------------------------------",
+            ""
+        ]
+        for r in ok_written[:100]:
+            report_lines.append(u"- {} ({})".format(r["path"], ", ".join(r["fields_written"])))
+        for r in errored[:50]:
+            report_lines.append(u"- [ERROR] {}: {}".format(r["path"], r.get("error", "")))
+        log_path = write_run_log(report_lines)
+        if log_path:
+            report_lines.insert(4, "Log file: {}".format(log_path))
+
+        show_text_dialog("Sidecar .nfo Export Summary", "\n".join(report_lines))
+        show_notification("Metadata Updatarr", "Exported {} .nfo file(s)".format(len(ok_written)))
+    except Exception as e:
+        progress.close()
+        if w_prog:
+            w_prog.close()
+        log("Error exporting sidecar NFOs: {}".format(e), "error")
+        show_ok_dialog("Export Error", "An error occurred during .nfo export:\n{}".format(e))
     finally:
         adapter.close()
 
@@ -1385,6 +1887,15 @@ def main():
     elif "--repair-art" in args or "action=repairart" in args:
         run_repair_broken_artwork()
         return
+    elif "--export-nfo" in args or "action=exportnfo" in args:
+        run_export_nfos()
+        return
+    elif "--locks" in args or "action=locks" in args:
+        run_manage_locks_and_audit()
+        return
+    elif "--reset-cache" in args or "action=resetcache" in args:
+        run_reset_scan_caches()
+        return
     elif "--mappings" in args or "action=mappings" in args:
         run_manage_custom_mappings()
         return
@@ -1422,10 +1933,13 @@ def main():
         "Video Versions: Group Duplicates & Clean Orphans",
         "Missing Metadata: Scan & Update",
         "Missing Metadata: Dry Run (Preview)",
-        "Artwork: Scan & Repair Broken (404) Links",
+        "Artwork: Scan & Repair Broken (404 / Missing) Links",
+        "Metadata: Export Enriched Metadata to .nfo Files",
         "Library Health & Quota Dashboard",
+        "Manage Locked Items & Audit History",
         "Manage Custom Version Mappings",
         "Manage Excluded Library Paths",
+        "Reset Incremental Scan & Retry Cache",
         "Switch Target Database",
         "View Run Logs",
         "Create Database Backup",
@@ -1457,20 +1971,26 @@ def main():
     elif choice == 10:
         run_repair_broken_artwork()
     elif choice == 11:
-        run_library_diagnostics()
+        run_export_nfos()
     elif choice == 12:
-        run_manage_custom_mappings()
+        run_library_diagnostics()
     elif choice == 13:
-        run_manage_excluded_paths()
+        run_manage_locks_and_audit()
     elif choice == 14:
-        run_switch_database()
+        run_manage_custom_mappings()
     elif choice == 15:
-        run_view_logs()
+        run_manage_excluded_paths()
     elif choice == 16:
-        run_manual_backup()
+        run_reset_scan_caches()
     elif choice == 17:
-        run_restore()
+        run_switch_database()
     elif choice == 18:
+        run_view_logs()
+    elif choice == 19:
+        run_manual_backup()
+    elif choice == 20:
+        run_restore()
+    elif choice == 21:
         open_settings()
 
 

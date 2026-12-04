@@ -1,6 +1,6 @@
 # script.metadata.updatarr
 
-**Metadata Updatarr** (`v0.4.0`) is a unified Kodi add-on (compatible with Kodi 21 Omega, Kodi 22 Piers, and Kodi 23+) that combines **Video Versions** management with **Missing Metadata, Artwork Health, Trailers & Localized Age Rating** enrichment directly in Kodi's database.
+**Metadata Updatarr** (`v0.5.0`) is a unified Kodi add-on (compatible with Kodi 21 Omega, Kodi 22 Piers, and Kodi 23+) that combines **Video Versions** management with **Missing Metadata, Artwork Health, Sidecar `.nfo` Export, Trailers & Localized Age Rating** enrichment directly in Kodi's database.
 
 - **Author:** Skippy-McSkipface
 - **Website:** [jonnypuma/script.metadata.updatarr](https://github.com/jonnypuma/script.metadata.updatarr)
@@ -9,19 +9,20 @@
 
 ## Features
 
-### 1. Missing Metadata, Artwork & Localized Age Rating Recovery
-- **Seasons (`seasons.plot`, `seasons.name`, `art`):** Fills missing season overviews, empty/generic season names, and missing season posters (with optional Specials toggle).
-- **Movies (`c01`–`c21`, links, `art`, `streamdetails`, `sets`):** Fills missing plot, tagline, runtime, localized age rating (`c12`), genres (`genre_link`), studios (`studio_link`), directors (`c15` + `director_link`), writers (`c06` + `writer_link`), YouTube trailer (`c19`), production countries (`c21` + `country_link`), cast (`actor_link`), artwork (`poster`, `fanart`, `clearlogo`), video/audio/subtitle `streamdetails`, and auto-links unassigned movies into Movie Sets (`idSet`, with optional **2+ owned movies** minimum rule).
+### 1. Missing Metadata, Artwork, Sidecar `.nfo` Export & Localized Age Rating Recovery
+- **Seasons (`seasons.plot`, `seasons.name`, `art`):** Fills missing season overviews, empty/generic season names, and season artwork (`poster` plus optional Fanart.tv `banner`/`landscape`, with optional Specials toggle).
+- **Movies (`c01`–`c21`, `premiered`, links, `art`, `streamdetails`, `sets`):** Fills missing plot, tagline, original title (`c16`), release date (`premiered`), runtime, localized age rating (`c12`), genres (`genre_link`), studios (`studio_link`), directors (`c15` + `director_link`), writers (`c06` + `writer_link`), YouTube trailer (`c19`), production countries (`c21` + `country_link`), cast (`actor_link`), optional TMDB keywords (`tag` / `tag_link`), core & optional extended artwork (`poster`, `fanart`, `clearlogo`, `clearart`, `banner`, `landscape`, `discart`), video/audio/subtitle `streamdetails`, and auto-links unassigned movies into Movie Sets (`idSet`, with optional **2+ owned movies** minimum rule).
 - **Movie Sets (`sets.strOverview`, `sets.strSet`, `art`):** Auto-creates/links sets and fills missing collection overviews, names, and set artwork (`poster`, `fanart`, `clearlogo`) from `.nfo` `<set>` tags or TMDB `/collection/{id}`.
-- **TV Shows & Episodes (with 10x–25x Season-Level Episode Batching):** Fills missing TV show plot, localized age rating (`c13`), genres, studios, cast, and artwork, plus episode placeholder title replacement (`Episode 1`, `TBA` -> real title), plot, runtime, directors (`c10` + `director_link`), writers (`c04` + `writer_link`), episode stills (`thumb`, including optional replacement of `image://video@...` auto-generated frame captures), and `streamdetails`—fetching all episodes per season in a single TMDB request.
-- **Smart Exponential Retry Backoff (`24h -> 7d -> 30d`):** Newly aired episodes or titles whose metadata hasn't landed on TMDB yet automatically retry after 24 hours, 7 days, and 30 days instead of being permanently skipped by incremental state.
-- **Broken (`404`/`410`) Artwork Scanner, Repair & `Textures*.db` Invalidation:** Concurrently scans remote HTTP/HTTPS URLs in `art`, replaces dead links with live TMDB / Fanart.tv / OMDb URLs (`--repair-art`), and purges stale thumbnails from Kodi's local `Textures13.db` / `Textures14.db` and `Thumbnails/` cache whenever artwork is replaced.
-- **Persisted Resolved `tmdb` UniqueIDs:** Automatically saves newly resolved `tmdb` IDs (from `imdb` `/find` lookups) into Kodi's `uniqueid` table so future runs never need to re-resolve them.
-- **Country-Specific Age Ratings:** Configure any ISO-3166-1 country code (e.g. `US`, `DK`, `DE`, `UK`, `NL`, `SE`, `AU`) with automatic neighbor-country age conversion when local TMDB data is missing, plus an optional toggle to replace foreign `Rated PG-13` certifications.
-- **Primary + Fallback TMDB Language:** Queries your primary language first and automatically falls back per empty field to your fallback language (e.g. `en-US`) in a single TMDB `translations` request.
-- **Context Menu Single-Item Scan, Audit, Revert & Field Locking:** Right-click -> **Manage -> Metadata Updatarr: Manage Item** on any movie, TV show (scans show + seasons + episodes), season, episode, or movie set to **Scan & Fill Missing Metadata Now**, view provider sources & old/new values, revert & lock updated fields, or lock an item/field against future updates.
-- **Library Health & Quota Dashboard:** One-click GUI report (`--status`) showing missing metadata/artwork/`streamdetails` counts, foreign age rating counts, OMDb remaining daily quota (`xxx / 950`), locked items, excluded paths, and next scheduled run time.
-- **Library Path / Source Exclusions:** Exclude folders or sources (e.g. `Home Videos; Sports`) via settings or the interactive **Manage Excluded Library Paths** menu.
+- **TV Shows & Episodes (with 10x–25x Season-Level Episode Batching):** Fills missing TV show plot, status (`c15`: `Returning Series` / `Ended` / `Canceled`), first aired date (`c05`), localized age rating (`c13`), genres, studios, cast, optional TMDB keyword tags, and core/extended artwork (`characterart`, `clearart`, `banner`, `landscape`), plus episode placeholder title replacement (`Episode 1`, `TBA` -> real title), plot, runtime, directors (`c10` + `director_link`), writers (`c04` + `writer_link`), guest-star cast (`actor_link`), episode stills (`thumb`, including optional replacement of `image://video@...` auto-generated frame captures), and `streamdetails`—fetching all episodes per season in a single TMDB request.
+- **Zero-Cost External ID Backfill (`tmdb`, `imdb`, `tvdb`):** Persists newly resolved `tmdb`, `imdb`, and `tvdb` IDs (via TMDB `external_ids` append) directly into Kodi's `uniqueid` table, unlocking Fanart.tv for TV shows and OMDb for movies in the exact same scan pass.
+- **Row-Scoped MariaDB Preloads & Smart Exponential Retry Backoff (`24h -> 7d -> 30d`):** Write-phase link/art/uniqueid queries are strictly row-scoped (`WHERE media_id IN (...)`) for fast incremental updates on 100k+ item libraries, and items with unfillable gaps automatically retry on a `24h -> 7d -> 30d` cooldown instead of being permanently skipped.
+- **Broken Remote (`404`/`410`) & Local/SMB Artwork Repair + `Textures*.db` Invalidation:** Concurrently scans remote HTTP/HTTPS URLs and optionally local/SMB paths (with an offline-NAS parent-folder safeguard), replaces broken links with live TMDB / Fanart.tv / OMDb URLs (`--repair-art`), logs repairs to `AuditManager`, and purges stale thumbnails in Kodi's local `Textures13.db` / `Textures14.db` and `Thumbnails/` cache.
+- **Optional Sidecar `.nfo` Export / Write-Back (`--export-nfo`):** Safely writes enriched metadata from Kodi's DB back to sidecar `.nfo` files in-place (over local or SMB/NFS VFS) without wiping custom user tags (`<playcount>`, `<watched>`, `<edition>`, `<videoassettitle>`, `<fileinfo>`), available both in bulk (with Dry Run preview) and per-item via the context menu.
+- **Country-Specific Age Ratings & Primary + Fallback TMDB Language:** Configure any ISO-3166-1 country code (e.g. `US`, `DK`, `DE`, `UK`, `NL`, `SE`, `AU`) with regional neighbor age conversion, optional foreign rating replacement, and per-field fallback language via TMDB `translations`.
+- **Centralized Locks/Audit Manager, Cache Reset & Context Menu:**
+  - Right-click -> **Manage -> Metadata Updatarr: Manage Item** to scan a single item, view audit history, revert & lock updated fields, lock/unlock fields, or export to `.nfo`.
+  - Main menu **Manage Locked Items & Audit History** (`--locks`) and **Reset Incremental Scan & Retry Cache** (`--reset-cache`), plus retry-backoff queue visibility in **Library Health & Quota Dashboard** (`--status`).
+- **Library Path / Source Exclusions:** Exclude folders or sources (e.g. `Home Videos; Sports`) via settings or **Manage Excluded Library Paths**.
 - **Multi-Provider Fallback with Safe Rate Limits (`-5%`):**
   1. **Local `.nfo` files** (`seasonXX.nfo`, `tvshow.nfo`, `<filename>.nfo`, `movie.nfo`)
   2. **TMDbHelper / TMDB API** (capped at **47 req/s** = `50 - 5%` with `Retry-After` backoff)
@@ -38,8 +39,8 @@
 - **Label Normalization:** Consolidates enum/placeholder `videoversiontype` entries in the DB.
 
 ### 3. Database, Fast Differential Backups & Persisted Service
-- **Kodi-Version-Aware Database Detection, Multi-Schema Sync & Switcher:** Auto-detects MariaDB/MySQL (`advancedsettings.xml`) or SQLite (`MyVideos*.db`), includes a manual **Test database connection** button, lets you switch target schemas, and optionally syncs updates across all Kodi video schemas on your MariaDB server (`sync_all_mysql_schemas`).
-- **Fast Row-Scoped Differential & Full 3+ Backups:** Incremental MariaDB updates (`<= 500` items) save instant row-scoped JSON differential backups (`mysql_diff_*_bak_*.json`) instead of cloning 97k-row tables, while bulk/manual runs take full table snapshots—all restorable from **Restore Database Backup** with `>= 3` backups retained.
+- **Hardened MariaDB/MySQL & SQLite Support with Full Multi-Schema Sync:** Auto-detects `advancedsettings.xml` or `MyVideos*.db` with safe connection/read/write timeouts and `utf8mb4` charset, includes a manual **Test database connection** button, target schema switcher, and `sync_all_mysql_schemas` across version scans, metadata scans, scheduled runs, auto-defaults, duplicate grouping, label normalization, and broken artwork repair.
+- **Collision-Safe Differential & Full 3+ Backups:** Incremental MariaDB updates (`<= 500` items) save instant millisecond-stamped row-scoped JSON differential backups (`mysql_diff_*_bak_*.json`) instead of cloning 97k-row tables, while bulk/manual runs take full table snapshots—all restorable from **Restore Database Backup** with `>= 3` backups retained.
 - **Persisted Schedule & Playback Guard:** Background schedule timestamps persist across Kodi restarts (`service_state.json`) so Weekly (`168h`) and Monthly (`720h`) schedules fire reliably, and background DB writes automatically pause while video playback is active.
 
 ---
@@ -52,7 +53,10 @@ python main.py --full-scan
 python main.py --dry-run
 python main.py --metadata
 python main.py --metadata-dry-run
+python main.py --export-nfo
 python main.py --status
+python main.py --locks
+python main.py --reset-cache
 python main.py --excluded-paths
 python main.py --defaults
 python main.py --auto-defaults

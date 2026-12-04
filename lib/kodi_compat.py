@@ -119,6 +119,27 @@ def read_text_file(path):
             return f.read()
 
 
+def write_text_file(path, content):
+    text = content if isinstance(content, str) else str(content)
+    if HAS_KODI:
+        f = xbmcvfs.File(path, 'w')
+        try:
+            try:
+                ok = f.write(text)
+            except TypeError:
+                ok = f.write(bytearray(text.encode('utf-8')))
+            return bool(ok) if ok is not None else True
+        finally:
+            f.close()
+    else:
+        parent = os.path.dirname(path)
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        with open(path, 'w', encoding='utf-8') as f:
+            f.write(text)
+        return True
+
+
 def copy_file(src, dst):
     if HAS_KODI:
         return xbmcvfs.copy(src, dst)

@@ -48,6 +48,43 @@ def _json_default(obj):
     return str(obj)
 
 
+BACKUP_TS_RE = r"\d{8}_\d{6}(?:_\d{3}(?:_\d{2})?)?"
+
+
+def _make_ts_token():
+    now = datetime.now()
+    return "{}_{:03d}".format(now.strftime("%Y%m%d_%H%M%S"), now.microsecond // 1000)
+
+
+def _unique_file_ts_token(directory, filename_builder):
+    base_ts = _make_ts_token()
+    ts = base_ts
+    seq = 1
+    while os.path.exists(os.path.join(directory, filename_builder(ts))):
+        ts = "{}_{:02d}".format(base_ts, seq)
+        seq += 1
+    return ts
+
+
+def _unique_table_ts_token(existing_tables, prefix="videoversion_bak_"):
+    base_ts = _make_ts_token()
+    existing_lower = {t.lower() for t in (existing_tables or [])}
+    ts = base_ts
+    seq = 1
+    while (prefix + ts).lower() in existing_lower:
+        ts = "{}_{:02d}".format(base_ts, seq)
+        seq += 1
+    return ts
+
+
+def _format_ts_display(ts_str):
+    try:
+        dt = datetime.strptime(ts_str[:15], "%Y%m%d_%H%M%S")
+        return dt.strftime("%Y-%m-%d %H:%M:%S")
+    except ValueError:
+        return ts_str
+
+
 class BackupManager:
     def __init__(self, adapter, retention=5):
         self.adapter = adapter
@@ -72,7 +109,10 @@ class BackupManager:
 
         base_name = os.path.basename(db_path)
         name_root, ext = os.path.splitext(base_name)
-        ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+        ts = _unique_file_ts_token(
+            self.backup_dir,
+            lambda token: "{}_bak_{}{}".format(name_root, token, ext)
+        )
         bak_filename = "{}_bak_{}{}".format(name_root, ts, ext)
         bak_path = os.path.join(self.backup_dir, bak_filename)
 
@@ -93,7 +133,7 @@ class BackupManager:
     def _list_sqlite_backups(self):
         self._ensure_backup_dir()
         _, files = list_dir(self.backup_dir)
-        pattern = re.compile(r"^(.+)_bak_(\d{8}_\d{6})\.db$", re.IGNORECASE)
+        pattern = re.compile(r"^(.+)_bak_(" + BACKUP_TS_RE + r")\.db$", re.IGNORECASE)
         backups = []
         for f in files:
             m = pattern.match(f)
@@ -101,11 +141,7 @@ class BackupManager:
                 ts_str = m.group(2)
                 full_path = os.path.join(self.backup_dir, f)
                 size_kb = os.path.getsize(full_path) // 1024 if os.path.exists(full_path) else 0
-                try:
-                    dt = datetime.strptime(ts_str, "%Y%m%d_%H%M%S")
-                    formatted_date = dt.strftime("%Y-%m-%d %H:%M:%S")
-                except ValueError:
-                    formatted_date = ts_str
+                formatted_date = _format_ts_display(ts_str)
 
                 backups.append(BackupInfo(
                     identifier=full_path,
@@ -126,7 +162,7 @@ class BackupManager:
 
         self.adapter.close()
 
-        ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+        ts = _make_ts_token()
         emergency_bak = target_path + ".pre_restore_{}.bak".format(ts)
         if os.path.exists(target_path):
             copy_file(target_path, emergency_bak)
@@ -186,8 +222,11 @@ class BackupManager:
         self._ensure_backup_dir()
         tables = set(self.adapter.get_tables())
         captured, total_rows = self._capture_diff_scopes(row_scopes, tables)
-        ts = datetime.now().strftime("%Y%m%d_%H%M%S")
         db_tok = self._mysql_db_token()
+        ts = _unique_file_ts_token(
+            self.backup_dir,
+            lambda token: "mysql_diff_{}_bak_{}.json".format(db_tok, token)
+        )
         fname = "mysql_diff_{}_bak_{}.json".format(db_tok, ts)
         fpath = os.path.join(self.backup_dir, fname)
 
@@ -218,8 +257,8 @@ class BackupManager:
             if 0 < total_scoped_ids <= FAST_DIFF_MAX_IDS:
                 return self._create_mysql_diff_backup(row_scopes)
 
-        ts = datetime.now().strftime("%Y%m%d_%H%M%S")
         tables = self.adapter.get_tables()
+        ts = _unique_table_ts_token(tables, prefix="videoversion_bak_")
 
         base_tables = ["videoversion", "videoversiontype"]
         if "seasons" in tables:
@@ -248,7 +287,7 @@ class BackupManager:
 
     def _list_mysql_backups(self):
         tables = self.adapter.get_tables()
-        pattern = re.compile(r"^videoversion_bak_(\d{8}_\d{6})$", re.IGNORECASE)
+        pattern = re.compile(r"^videoversion_bak_(" + BACKUP_TS_RE + r")$", re.IGNORECASE)
         backups = []
 
         for tbl in tables:
@@ -257,12 +296,7 @@ class BackupManager:
                 ts_str = m.group(1)
                 vt_tbl = "videoversiontype_bak_{}".format(ts_str)
                 has_vt = vt_tbl in tables
-
-                try:
-                    dt = datetime.strptime(ts_str, "%Y%m%d_%H%M%S")
-                    formatted_date = dt.strftime("%Y-%m-%d %H:%M:%S")
-                except ValueError:
-                    formatted_date = ts_str
+                formatted_date = _format_ts_display(ts_str)
 
                 counts = self.adapter.query("SELECT COUNT(*) AS c FROM `{}`".format(tbl))
                 row_count = counts[0]["c"] if counts else 0
@@ -280,18 +314,17 @@ class BackupManager:
         self._ensure_backup_dir()
         _, files = list_dir(self.backup_dir)
         db_tok = self._mysql_db_token()
-        diff_pat = re.compile(r"^mysql_diff_" + re.escape(db_tok) + r"_bak_(\d{8}_\d{6})\.json$", re.IGNORECASE)
+        diff_pat = re.compile(
+            r"^mysql_diff_" + re.escape(db_tok) + r"_bak_(" + BACKUP_TS_RE + r")\.json$",
+            re.IGNORECASE
+        )
         for f in (files or []):
             m = diff_pat.match(f)
             if m:
                 ts_str = m.group(1)
                 fpath = os.path.join(self.backup_dir, f)
                 size_kb = max(1, os.path.getsize(fpath) // 1024) if os.path.exists(fpath) else 0
-                try:
-                    dt = datetime.strptime(ts_str, "%Y%m%d_%H%M%S")
-                    formatted_date = dt.strftime("%Y-%m-%d %H:%M:%S")
-                except ValueError:
-                    formatted_date = ts_str
+                formatted_date = _format_ts_display(ts_str)
                 backups.append(BackupInfo(
                     identifier="diff:" + fpath,
                     timestamp_str=ts_str,
@@ -312,10 +345,14 @@ class BackupManager:
         tables = set(self.adapter.get_tables())
 
         # Save emergency pre-restore diff snapshot first
-        pre_ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+        db_tok = self._mysql_db_token()
+        pre_ts = _unique_file_ts_token(
+            self.backup_dir,
+            lambda token: "mysql_diff_{}_pre_restore_{}.json".format(db_tok, token)
+        )
         pre_captured, _ = self._capture_diff_scopes(scopes, tables)
         pre_path = os.path.join(
-            self.backup_dir, "mysql_diff_{}_pre_restore_{}.json".format(self._mysql_db_token(), pre_ts)
+            self.backup_dir, "mysql_diff_{}_pre_restore_{}.json".format(db_tok, pre_ts)
         )
         with open(pre_path, "w", encoding="utf-8") as pf:
             json.dump({"scopes": pre_captured, "timestamp": pre_ts}, pf, default=_json_default)
@@ -366,7 +403,7 @@ class BackupManager:
         if v_bak not in tables:
             raise RuntimeError("Backup table '{}' does not exist in database.".format(v_bak))
 
-        pre_ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+        pre_ts = _unique_table_ts_token(tables, prefix="videoversion_bak_pre_restore_")
         pre_v = "videoversion_bak_pre_restore_{}".format(pre_ts)
         pre_vt = "videoversiontype_bak_pre_restore_{}".format(pre_ts)
         pre_s = "seasons_bak_pre_restore_{}".format(pre_ts)

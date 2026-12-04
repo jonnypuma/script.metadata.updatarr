@@ -93,12 +93,17 @@ def build_summary_lines(
 
 
 def write_run_log(lines):
-    """Write report lines to a timestamped log file and return its path (or None on failure)."""
+    """Write report lines to a collision-safe timestamped log file and return its path (or None on failure)."""
     try:
         log_dir = get_log_dir()
         make_dirs(log_dir)
-        ts = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
-        log_path = os.path.join(log_dir, "updatarr_{}.log".format(ts))
+        now = datetime.datetime.now()
+        base_ts = "{}_{:03d}".format(now.strftime("%Y%m%d_%H%M%S"), now.microsecond // 1000)
+        log_path = os.path.join(log_dir, "updatarr_{}.log".format(base_ts))
+        seq = 1
+        while os.path.exists(log_path):
+            log_path = os.path.join(log_dir, "updatarr_{}_{:02d}.log".format(base_ts, seq))
+            seq += 1
         with open(log_path, "w", encoding="utf-8") as f:
             f.write("\n".join(lines) + "\n")
         _prune_old_logs(log_dir)
