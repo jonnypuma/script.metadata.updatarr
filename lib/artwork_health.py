@@ -5,10 +5,11 @@ Checks remote HTTP/HTTPS URLs stored in Kodi's `art` table concurrently with saf
 resolves fresh replacement artwork from TMDB / Fanart.tv / OMDb, updates `art`, and invalidates
 stale entries in Kodi's local `Textures*.db` thumbnail cache.
 """
+import os
 import urllib.request
 import urllib.error
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from lib.kodi_compat import log, file_exists
+from lib.kodi_compat import log, file_exists, list_dir
 from lib.backup_manager import BackupManager
 from lib.tmdbhelper_client import TMDbFallbackClient, RateLimiter
 from lib.fanart_client import FanartTVClient
@@ -38,7 +39,29 @@ def is_local_or_network_art_path(url):
     low = u.lower()
     if low.startswith(("http://", "https://")) or low.startswith(VIRTUAL_ART_SCHEMES):
         return False
+    # Bare filenames without a scheme or directory separator (e.g. DefaultFolder.png)
+    # are Kodi skin-relative texture names, not filesystem paths.
+    if "://" not in u and "/" not in u and "\\" not in u:
+        return False
     return True
+
+
+def _derive_parent_folder(path):
+    """Derive a parent directory for paths whose media context has no folder (e.g. Movie Sets)."""
+    p = (path or "").strip()
+    if not p:
+        return ""
+    if "/" in p:
+        parent = p.rsplit("/", 1)[0] + "/"
+        # Avoid returning bare 'smb://' or 'nfs://' without host/share
+        if "://" in p:
+            after_scheme = parent.split("://", 1)[1].strip("/")
+            if not after_scheme:
+                return ""
+        return parent
+    if "\\" in p:
+        return p.rsplit("\\", 1)[0] + "\\"
+    return ""
 
 
 def check_artwork_url_status(url, timeout=8, rate_limiter=None):
@@ -110,15 +133,17 @@ def _load_media_context(adapter):
 
     if "movie" in tables:
         sql = """
-        SELECT m.idMovie, m.c00 AS title, m.idSet, p.strPath
+        SELECT m.idMovie, m.c00 AS title, m.idSet, p.strPath, f.strFilename
         FROM movie m
         LEFT JOIN files f ON m.idFile = f.idFile
         LEFT JOIN path p ON f.idPath = p.idPath
         """
         for r in adapter.query(sql):
+            fname = (r.get("strFilename") or "").strip()
             ctx["movie"][r["idMovie"]] = {
                 "label": r.get("title") or "Movie #{}".format(r["idMovie"]),
                 "path": r.get("strPath") or "",
+                "stem": os.path.splitext(fname)[0] if fname else "",
                 "idSet": r.get("idSet"),
             }
 
@@ -151,7 +176,7 @@ def _load_media_context(adapter):
 
     if "episode" in tables:
         sql = """
-        SELECT e.idEpisode, e.idShow, e.c00 AS title, e.c12 AS season_num, e.c13 AS episode_num, p.strPath
+        SELECT e.idEpisode, e.idShow, e.c00 AS title, e.c12 AS season_num, e.c13 AS episode_num, p.strPath, f.strFilename
         FROM episode e
         LEFT JOIN files f ON e.idFile = f.idFile
         LEFT JOIN path p ON f.idPath = p.idPath
@@ -163,6 +188,7 @@ def _load_media_context(adapter):
                 ep_code = "S{:02d}E{:02d}".format(int(r.get("season_num") or 0), int(r.get("episode_num") or 0))
             except (TypeError, ValueError):
                 ep_code = "S{}E{}".format(r.get("season_num") or 0, r.get("episode_num") or 0)
+            fname = (r.get("strFilename") or "").strip()
             ctx["episode"][r["idEpisode"]] = {
                 "idShow": sid,
                 "season": r.get("season_num"),
@@ -173,6 +199,7 @@ def _load_media_context(adapter):
                     r.get("title") or "Episode"
                 ),
                 "path": r.get("strPath") or show_info.get("path") or "",
+                "stem": os.path.splitext(fname)[0] if fname else "",
             }
 
     if "sets" in tables:
@@ -191,10 +218,113 @@ def _load_media_context(adapter):
     return ctx
 
 
+def _join_media_path(folder, filename):
+    if "://" in folder or "/" in folder:
+        return folder.rstrip("/") + "/" + filename
+    return os.path.join(folder, filename)
+
+
+def _find_local_replacement_art(mtype, mid, art_type, dead_url, ctx, dir_cache, dir_lister):
+    """Check the item's media folder for standard local artwork files before querying online APIs."""
+    if not dir_lister:
+        return ""
+    item_ctx = (ctx.get(mtype) or {}).get(mid) or {}
+    folder = item_ctx.get("path") or _derive_parent_folder(dead_url)
+    if not folder:
+        return ""
+
+    fnorm = folder.rstrip("/\\") + ("/" if ("://" in folder or "/" in folder) else "\\")
+    if fnorm not in dir_cache:
+        try:
+            _, files = dir_lister(folder)
+            dir_cache[fnorm] = {f.lower(): f for f in (files or []) if f}
+        except Exception:
+            dir_cache[fnorm] = {}
+
+    files_map = dir_cache[fnorm]
+    if not files_map:
+        return ""
+
+    atype = (art_type or "").strip().lower()
+    if not atype:
+        return ""
+
+    aliases = [atype]
+    if atype == "clearlogo":
+        aliases.append("logo")
+    elif atype == "discart":
+        aliases.append("disc")
+    elif atype == "fanart":
+        aliases.append("backdrop")
+
+    bases = []
+    if mtype == "movie":
+        stem = item_ctx.get("stem") or ""
+        if stem:
+            for a in aliases:
+                bases.append("{}-{}".format(stem, a))
+        for a in aliases:
+            bases.append(a)
+        if atype == "poster":
+            bases.extend(["folder", "cover"])
+    elif mtype in ("tvshow", "set"):
+        for a in aliases:
+            bases.append(a)
+        if atype == "poster":
+            bases.append("folder")
+    elif mtype == "season":
+        s_num = item_ctx.get("season")
+        if s_num is not None:
+            try:
+                sn = int(s_num)
+                prefixes = ["season-specials", "season00", "season0"] if sn == 0 else [
+                    "season{:02d}".format(sn), "season{}".format(sn)
+                ]
+                for p in prefixes:
+                    for a in aliases:
+                        bases.append("{}-{}".format(p, a))
+            except (TypeError, ValueError):
+                pass
+    elif mtype == "episode":
+        stem = item_ctx.get("stem") or ""
+        if stem:
+            for a in aliases:
+                bases.append("{}-{}".format(stem, a))
+            if atype == "thumb":
+                tbn_match = files_map.get("{}.tbn".format(stem).lower())
+                if tbn_match:
+                    cand_path = _join_media_path(folder, tbn_match)
+                    if cand_path != dead_url:
+                        return cand_path
+
+    for base in bases:
+        for ext in (".jpg", ".jpeg", ".png", ".webp"):
+            actual = files_map.get((base + ext).lower())
+            if actual:
+                cand_path = _join_media_path(folder, actual)
+                if cand_path != dead_url:
+                    return cand_path
+    return ""
+
+
 def _resolve_replacement_art(
-    mtype, mid, art_type, dead_url, ctx, tmdb_client, fanart_client, omdb_client, url_checker
+    mtype, mid, art_type, dead_url, ctx, tmdb_client, fanart_client, omdb_client, url_checker,
+    dir_cache=None, dir_lister=None
 ):
-    """Try TMDB -> Fanart.tv -> OMDb for a live replacement URL different from `dead_url`."""
+    """Try Local Files -> TMDB -> Fanart.tv -> OMDb for a replacement different from `dead_url`."""
+    if dir_cache is not None and dir_lister is not None:
+        local_match = _find_local_replacement_art(
+            mtype=mtype,
+            mid=mid,
+            art_type=art_type,
+            dead_url=dead_url,
+            ctx=ctx,
+            dir_cache=dir_cache,
+            dir_lister=dir_lister,
+        )
+        if local_match:
+            return local_match, "Local File"
+
     candidates = []  # list of (new_url, source_name)
     uids = ctx["uids"].get((mtype, mid)) or {}
 
@@ -310,7 +440,8 @@ def scan_broken_artwork(
     url_checker=None,
     include_remote=True,
     include_local=False,
-    local_exists_checker=None
+    local_exists_checker=None,
+    dir_lister=None
 ):
     """
     Scan remote HTTP/HTTPS URLs (for `404`/`410`) and optionally local/SMB paths (for missing files)
@@ -349,7 +480,7 @@ def scan_broken_artwork(
         mid = r.get("media_id")
         art_type = (r.get("type") or "").strip()
         url = (r.get("url") or "").strip()
-        if mtype not in SUPPORTED_ART_MEDIA_TYPES or not url or not art_type:
+        if mtype not in SUPPORTED_ART_MEDIA_TYPES or not url or not art_type or art_type.lower() == "icon":
             continue
         is_http = url.lower().startswith(("http://", "https://"))
         is_local = is_local_or_network_art_path(url)
@@ -408,10 +539,11 @@ def scan_broken_artwork(
             checked_done += 1
             try:
                 # Guard against offline NAS/unmounted drive: verify media folder exists first
-                if parent_path:
-                    pnorm = parent_path.rstrip("/\\") + "/"
+                effective_parent = parent_path or _derive_parent_folder(lpath)
+                if effective_parent:
+                    pnorm = effective_parent.rstrip("/\\") + "/"
                     if pnorm not in folder_reachable:
-                        folder_reachable[pnorm] = bool(local_checker(parent_path))
+                        folder_reachable[pnorm] = bool(local_checker(effective_parent))
                     if not folder_reachable[pnorm]:
                         continue
                 if not local_checker(lpath):
@@ -441,6 +573,8 @@ def scan_broken_artwork(
     omdb_client = OMDbFallbackClient(api_key=omdb_key, daily_limit=omdb_limit, cert_country=cert_cc)
 
     broken_items = []
+    dir_cache = {}
+    lister = dir_lister or list_dir
     dead_rows = [row for row in filtered_rows if row[3] in dead_url_codes]
     for idx, (mid, mtype, art_type, dead_url, label) in enumerate(dead_rows, 1):
         if progress_callback:
@@ -456,6 +590,8 @@ def scan_broken_artwork(
             fanart_client=fanart_client,
             omdb_client=omdb_client,
             url_checker=checker,
+            dir_cache=dir_cache,
+            dir_lister=lister,
         )
         broken_items.append({
             "media_id": mid,

@@ -1885,6 +1885,78 @@ class TestV050Enhancements(unittest.TestCase):
         self.assertEqual(st2["retry_queue"], 0)
         self.assertEqual(reset_version_scan_cache(db_key=db_key), 0)
 
+    def test_artwork_health_ignores_skin_icons_and_guards_set_smb_paths(self):
+        from lib.artwork_health import is_local_or_network_art_path, scan_broken_artwork
+
+        self.assertFalse(is_local_or_network_art_path("DefaultFolder.png"))
+        self.assertFalse(is_local_or_network_art_path("DefaultVideo.png"))
+        self.assertTrue(is_local_or_network_art_path("smb://nas/MovieSetInfo/Fast/banner.jpg"))
+
+        self.adapter.execute("INSERT INTO sets (idSet, strSet, strOverview) VALUES (10, 'Fast Collection', '');")
+        self.adapter.execute("INSERT INTO files VALUES (1, 1, 'Dune.2021.mkv', 0, NULL);")
+        self.adapter.execute("INSERT INTO movie VALUES (5, 1, 10, 'Dune', '', '', '', '', '', '', '', '', '', '', '', '', '');")
+        self.adapter.execute("INSERT INTO art (media_id, media_type, type, url) VALUES (5, 'movie', 'icon', 'DefaultFolder.png');")
+        self.adapter.execute("INSERT INTO art (media_id, media_type, type, url) VALUES (10, 'set', 'banner', 'smb://nas/MovieSetInfo/Fast/banner.jpg');")
+        self.adapter.commit()
+
+        # Unreachable set SMB folder -> skipped by derived parent-folder guard; skin icon also skipped
+        broken_unreachable, checked = scan_broken_artwork(
+            self.adapter,
+            include_remote=False,
+            include_local=True,
+            local_exists_checker=lambda _p: False
+        )
+        self.assertEqual(checked, 1)
+        self.assertEqual(len(broken_unreachable), 0)
+
+        # Reachable set folder, missing banner file -> flagged as MISSING_FILE
+        broken_missing, checked2 = scan_broken_artwork(
+            self.adapter,
+            include_remote=False,
+            include_local=True,
+            local_exists_checker=lambda p: p.endswith("/")
+        )
+        self.assertEqual(checked2, 1)
+        self.assertEqual(len(broken_missing), 1)
+        self.assertEqual(broken_missing[0]["media_type"], "set")
+        self.assertEqual(broken_missing[0]["art_type"], "banner")
+
+    def test_artwork_health_prefers_local_artwork_before_online_fallback(self):
+        from lib.artwork_health import scan_broken_artwork
+        from lib.config import AddonSettings
+
+        self.adapter.execute("INSERT INTO files VALUES (1, 1, 'Dune.2021.mkv', 0, NULL);")
+        self.adapter.execute("INSERT INTO movie VALUES (5, 1, 0, 'Dune', '', '', '', '', '', '', '', '', '', '', '', '', '');")
+        self.adapter.execute("INSERT INTO uniqueid (media_id, media_type, value, type) VALUES (5, 'movie', '438631', 'tmdb');")
+        stale_banner = os.path.join(self.media_dir, "Dune.2021.mkv-xpost-banner.jpg")
+        local_banner = os.path.join(self.media_dir, "banner.jpg")
+        with open(local_banner, "wb") as bf:
+            bf.write(b"fake-jpg")
+        stale_clearart = os.path.join(self.media_dir, "Dune.2021.mkv-xpost-clearart.png")
+        self.adapter.execute("INSERT INTO art (media_id, media_type, type, url) VALUES (5, 'movie', 'banner', ?);", (stale_banner,))
+        self.adapter.execute("INSERT INTO art (media_id, media_type, type, url) VALUES (5, 'movie', 'clearart', ?);", (stale_clearart,))
+        self.adapter.commit()
+
+        settings = AddonSettings()
+        with patch("lib.artwork_health.FanartTVClient.is_available", return_value=True), \
+             patch("lib.artwork_health.FanartTVClient.get_movie_art", return_value={
+                 "banner": "https://assets.fanart.tv/fanart/dune-banner.jpg",
+                 "clearart": "https://assets.fanart.tv/fanart/dune-clearart.png",
+             }):
+            broken, _ = scan_broken_artwork(
+                self.adapter,
+                settings=settings,
+                url_checker=lambda _u: (True, 200),
+                include_remote=False,
+                include_local=True,
+            )
+
+        by_type = {b["art_type"]: b for b in broken}
+        self.assertEqual(by_type["banner"]["source"], "Local File")
+        self.assertEqual(os.path.normpath(by_type["banner"]["new_url"]), os.path.normpath(local_banner))
+        self.assertEqual(by_type["clearart"]["source"], "Fanart.tv")
+        self.assertEqual(by_type["clearart"]["new_url"], "https://assets.fanart.tv/fanart/dune-clearart.png")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [0.5.1] - 2026-12-08
+
+### Added
+- **Local-First Artwork Repair (`lib/artwork_health.py`):** When repairing broken or missing artwork links, `_resolve_replacement_art()` now checks the item's media folder first (cached 1x per folder via `list_dir`) for standard local Kodi artwork files (`<stem>-<art_type>.*`, `<art_type>.*`, `seasonXX-<art_type>.*`, `folder.*`/`logo.*`/`disc.*`/`backdrop.*`, and `<stem>.tbn`) before falling back to TMDB, Fanart.tv, or OMDb.
+
+### Fixed
+- **Skip Kodi Skin Icons in Artwork Health Scan (`lib/artwork_health.py`):** `is_local_or_network_art_path()` now ignores bare skin-relative texture names without directory separators (such as `DefaultFolder.png` and `DefaultVideo.png`), and `scan_broken_artwork()` skips `art_type = "icon"` entries.
+- **Movie Set Unreachable-Share Guard (`lib/artwork_health.py`):** Added `_derive_parent_folder()` so Movie Set (`set`) `smb://`/`nfs://` artwork paths verify parent-folder reachability before flagging `MISSING_FILE`.
+
+---
+
 ## [0.5.0] - 2026-12-04
 
 ### Added
