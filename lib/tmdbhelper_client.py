@@ -403,16 +403,30 @@ class TMDbFallbackClient:
             return art
 
         poster = data.get("poster_path")
-        if not poster and images.get("posters"):
-            poster = images["posters"][0].get("file_path")
+        posters_list = images.get("posters") or []
+        if not poster and posters_list:
+            poster = posters_list[0].get("file_path")
         if poster:
             art["poster"] = TMDB_IMG_BASE + poster
 
+        textless_poster = next(
+            (p.get("file_path") for p in posters_list if not p.get("iso_639_1") and p.get("file_path")),
+            None
+        )
+        if textless_poster:
+            art["keyart"] = TMDB_IMG_BASE + textless_poster
+
         backdrop = data.get("backdrop_path")
-        if not backdrop and images.get("backdrops"):
-            backdrop = images["backdrops"][0].get("file_path")
+        backdrops_list = images.get("backdrops") or []
+        if not backdrop and backdrops_list:
+            backdrop = backdrops_list[0].get("file_path")
         if backdrop:
             art["fanart"] = TMDB_IMG_BASE + backdrop
+
+        for idx, bd in enumerate(
+            [b.get("file_path") for b in backdrops_list if b.get("file_path")][:9], 1
+        ):
+            art["fanart{}".format(idx)] = TMDB_IMG_BASE + bd
 
         logos = images.get("logos") or []
         if logos:

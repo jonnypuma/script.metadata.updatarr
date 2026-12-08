@@ -383,3 +383,7 @@ msgstr ""
 msgctxt "#32118"
 msgid "Also backfill extended artwork (clearart, banner, landscape, discart)"
 msgstr ""
+
+msgctxt "#32119"
+msgid "Repair broken artwork links during scheduled runs (replace-only, never deletes)"
+msgstr ""

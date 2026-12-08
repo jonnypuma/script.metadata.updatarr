@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [0.5.2] - 2026-12-08
+
+### Added
+- **Artwork Repair in Run All (`main.py`):** `run_all_updatarr()` (`Run All (Video Versions + Missing Metadata + Artwork Repair)`) now includes the broken artwork scanner and repair flow.
+- **Local-First Artwork in Missing Metadata (`lib/metadata_updater.py`, `lib/artwork_health.py`):** `MetadataUpdater` now checks the media folder for standard local Kodi artwork files (`<stem>-<art_type>.*`, `<art_type>.*`, `seasonXX-<art_type>.*`, `<stem>.tbn`) via shared `find_local_artwork_file()` before querying TMDB or Fanart.tv.
+- **Single-Item Broken Artwork Repair (`context.py`, `lib/artwork_health.py`):** Added **Repair Broken Artwork (404 / Missing Files)** (`scan_item_broken_artwork()`) to the right-click *Manage* context menu for movies, TV shows (including seasons/episodes), seasons, episodes, and movie sets.
+- **Opt-In Background Artwork Repair (`service.py`, `lib/config.py`, `resources/settings.xml`):** Added `service_repair_broken_artwork` setting (default off) for replace-only (`remove_unresolvable=False`) scheduled artwork repair across primary and secondary MariaDB schemas.
+- **Online `keyart` & Numbered `fanart1`–`fanart9` Fallback (`lib/tmdbhelper_client.py`, `lib/fanart_client.py`):** Mapped textless posters to `keyart` and multi-backdrop payloads to `fanart1`–`fanart9` across TMDB and Fanart.tv.
+
+---
+
 ## [0.5.1] - 2026-12-08
 
 ### Added

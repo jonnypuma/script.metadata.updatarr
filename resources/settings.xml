@@ -289,6 +289,14 @@
           </dependencies>
           <control type="toggle"/>
         </setting>
+        <setting id="service_repair_broken_artwork" type="boolean" label="32119">
+          <level>0</level>
+          <default>false</default>
+          <dependencies>
+            <dependency type="enable" setting="schedule_enabled">true</dependency>
+          </dependencies>
+          <control type="toggle"/>
+        </setting>
       </group>
     </category>
     <category id="backups" label="32035">

@@ -1,6 +1,6 @@
 # script.metadata.updatarr
 
-**Metadata Updatarr** (`v0.5.1`) is a unified Kodi add-on (compatible with Kodi 21 Omega, Kodi 22 Piers, and Kodi 23+) that combines **Video Versions** management with **Missing Metadata, Artwork Health, Sidecar `.nfo` Export, Trailers & Localized Age Rating** enrichment directly in Kodi's database.
+**Metadata Updatarr** (`v0.5.2`) is a unified Kodi add-on (compatible with Kodi 21 Omega, Kodi 22 Piers, and Kodi 23+) that combines **Video Versions** management with **Missing Metadata, Artwork Health, Sidecar `.nfo` Export, Trailers & Localized Age Rating** enrichment directly in Kodi's database.
 
 - **Author:** Skippy-McSkipface
 - **Website:** [jonnypuma/script.metadata.updatarr](https://github.com/jonnypuma/script.metadata.updatarr)

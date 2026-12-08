@@ -1957,6 +1957,69 @@ class TestV050Enhancements(unittest.TestCase):
         self.assertEqual(by_type["clearart"]["source"], "Fanart.tv")
         self.assertEqual(by_type["clearart"]["new_url"], "https://assets.fanart.tv/fanart/dune-clearart.png")
 
+    def test_metadata_updater_uses_local_artwork_before_online_and_single_item_fanart_keyart_repair(self):
+        from lib.metadata_updater import MetadataUpdater
+        from lib.artwork_health import scan_item_broken_artwork
+        from lib.tmdbhelper_client import TMDbFallbackClient
+        from lib.config import AddonSettings
+
+        # Local poster.jpg on disk with NO <thumb> in .nfo -> MetadataUpdater must pick Local File
+        local_poster = os.path.join(self.media_dir, "poster.jpg")
+        with open(local_poster, "wb") as pf:
+            pf.write(b"fake-poster")
+        self.adapter.execute("INSERT INTO files VALUES (1, 1, 'Dune.2021.mkv', 0, NULL);")
+        self.adapter.execute("INSERT INTO movie VALUES (5, 1, 0, 'Dune', 'Plot', 'Tagline', 'Dir', '9000', 'PG-13', 'Sci-Fi', 'Dir', 'Dune', 'Studio', 'plugin://yt', 'US', '', '2021-10-22');")
+        self.adapter.execute("INSERT INTO uniqueid (media_id, media_type, value, type) VALUES (5, 'movie', '438631', 'tmdb');")
+        self.adapter.commit()
+
+        settings = AddonSettings()
+        settings.update_missing_artwork = True
+        settings.update_missing_streamdetails = False
+        upd = MetadataUpdater(self.adapter, settings)
+        with patch.object(upd.tmdb, "is_available", return_value=False), \
+             patch.object(upd.fanart, "is_available", return_value=False):
+            _, changes = upd.scan_missing_metadata(
+                include_seasons=False, include_movies=True, include_tvshows=False,
+                include_episodes=False, include_sets=False, force_full=True
+            )
+        self.assertEqual(len(changes), 1)
+        self.assertIn("Local File", changes[0].source)
+        self.assertEqual(os.path.normpath(changes[0].art["poster"]), os.path.normpath(local_poster))
+
+        # Single-item broken artwork scan + keyart / fanart2 online fallback
+        client = TMDbFallbackClient(api_key="dummy")
+        extracted = client._extract_artwork({
+            "poster_path": "/p1.jpg",
+            "backdrop_path": "/b1.jpg",
+            "images": {
+                "posters": [{"file_path": "/key1.jpg", "iso_639_1": None}],
+                "backdrops": [{"file_path": "/b1.jpg"}, {"file_path": "/b2.jpg"}],
+                "logos": [],
+            }
+        }, media_type="movie")
+        self.assertEqual(extracted["keyart"], "https://image.tmdb.org/t/p/original/key1.jpg")
+        self.assertEqual(extracted["fanart2"], "https://image.tmdb.org/t/p/original/b2.jpg")
+
+        self.adapter.execute("INSERT INTO art (media_id, media_type, type, url) VALUES (5, 'movie', 'keyart', 'https://dead/keyart.jpg');")
+        self.adapter.execute("INSERT INTO art (media_id, media_type, type, url) VALUES (5, 'movie', 'fanart2', 'https://dead/fanart2.jpg');")
+        self.adapter.commit()
+
+        with patch("lib.artwork_health.TMDbFallbackClient.is_available", return_value=True), \
+             patch("lib.artwork_health.TMDbFallbackClient.get_movie_details", return_value={"art": extracted}):
+            broken, checked = scan_item_broken_artwork(
+                self.adapter,
+                media_type="movie",
+                media_id=5,
+                settings=settings,
+                url_checker=lambda u: (False, 404) if "dead/" in u else (True, 200),
+                include_remote=True,
+                include_local=True,
+            )
+        self.assertEqual(checked, 2)
+        by_type = {b["art_type"]: b for b in broken}
+        self.assertEqual(by_type["keyart"]["new_url"], "https://image.tmdb.org/t/p/original/key1.jpg")
+        self.assertEqual(by_type["fanart2"]["new_url"], "https://image.tmdb.org/t/p/original/b2.jpg")
+
 
 if __name__ == "__main__":
     unittest.main()

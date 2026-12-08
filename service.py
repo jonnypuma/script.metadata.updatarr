@@ -20,6 +20,7 @@ from lib.db_adapter import get_adapter_for_config
 from lib.version_updater import VersionUpdater
 from lib.metadata_updater import MetadataUpdater
 from lib.default_version_manager import apply_auto_default_versions, AUTO_DEFAULT_RULES
+from lib.artwork_health import scan_broken_artwork, repair_broken_artwork, sync_artwork_repairs_to_secondary
 from lib.run_logger import write_run_log
 
 try:
@@ -95,6 +96,7 @@ def run_silent_update(trigger_reason="Scheduled"):
     configs = resolve_target_database_configs(settings)
 
     total_updated = 0
+    bg_art_broken_items = None
     report_lines = [
         "=== Metadata Updatarr: Background Run ({}) ===".format(trigger_reason),
         "Timestamp: {}".format(datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")),
@@ -159,6 +161,36 @@ def run_silent_update(trigger_reason="Scheduled"):
                     report_lines.append(u"    - [{}] {} ({}): {}".format(
                         mch.target_table, mch.media_label, mch.source, mch.summary_parts()
                     ))
+
+            if getattr(settings, "service_repair_broken_artwork", False):
+                if idx == 0:
+                    broken_items, _ = scan_broken_artwork(
+                        adapter,
+                        settings=settings,
+                        include_remote=True,
+                        include_local=True,
+                    )
+                    bg_art_broken_items = broken_items
+                    if broken_items:
+                        rep_cnt, _, _ = repair_broken_artwork(
+                            adapter,
+                            broken_items=broken_items,
+                            remove_unresolvable=False,
+                            retention=settings.backup_retention,
+                        )
+                        if rep_cnt > 0:
+                            total_updated += rep_cnt
+                            report_lines.append("  Broken Artwork replaced: {}".format(rep_cnt))
+                elif bg_art_broken_items:
+                    rep_cnt, _ = sync_artwork_repairs_to_secondary(
+                        adapter,
+                        broken_items=bg_art_broken_items,
+                        remove_unresolvable=False,
+                        retention=settings.backup_retention,
+                    )
+                    if rep_cnt > 0:
+                        total_updated += rep_cnt
+                        report_lines.append("  Broken Artwork replaced (secondary): {}".format(rep_cnt))
         except Exception as e:
             log("Background update failed on {} with exception: {}".format(config, e), "error")
         finally:

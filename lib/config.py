@@ -111,6 +111,7 @@ class AddonSettings:
             self.schedule_interval = _get_int(addon, "schedule_interval", 24)
             self.run_on_scan = _get_bool(addon, "run_on_scan", True)
             self.run_on_startup = _get_bool(addon, "run_on_startup", False)
+            self.service_repair_broken_artwork = _get_bool(addon, "service_repair_broken_artwork", False)
 
             # Backups
             self.backup_retention = max(3, _get_int(addon, "backup_retention", 3))
@@ -171,6 +172,7 @@ class AddonSettings:
             self.schedule_interval = 24
             self.run_on_scan = True
             self.run_on_startup = False
+            self.service_repair_broken_artwork = False
             self.backup_retention = 3
             self.db_auto_detect = True
             self.sync_all_mysql_schemas = False

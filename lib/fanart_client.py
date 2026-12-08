@@ -92,6 +92,18 @@ class FanartTVClient:
         scoped = [it for it in items if str(it.get("season", "")).strip() == target]
         return self._pick_best_url(scoped)
 
+    def _add_numbered_and_keyart(self, art, posters, backgrounds):
+        if posters and isinstance(posters, list):
+            textless = next(
+                (it.get("url") for it in posters if (it.get("lang") or "").lower() in ("00", "") and it.get("url")),
+                ""
+            )
+            if textless:
+                art["keyart"] = textless
+        if backgrounds and isinstance(backgrounds, list):
+            for idx, bg in enumerate([it.get("url") for it in backgrounds if it.get("url")][:9], 1):
+                art["fanart{}".format(idx)] = bg
+
     def get_movie_art(self, tmdb_or_imdb_id):
         data = self._fetch("movies", tmdb_or_imdb_id)
         if not isinstance(data, dict):
@@ -110,6 +122,7 @@ class FanartTVClient:
             url = self._pick_best_url(items)
             if url:
                 art[art_key] = url
+        self._add_numbered_and_keyart(art, data.get("movieposter"), data.get("moviebackground"))
         return art
 
     def get_tvshow_art(self, tvdb_id):
@@ -130,6 +143,7 @@ class FanartTVClient:
             url = self._pick_best_url(items)
             if url:
                 art[art_key] = url
+        self._add_numbered_and_keyart(art, data.get("tvposter"), data.get("showbackground"))
         return art
 
     def get_season_art(self, tvdb_id, season_num):

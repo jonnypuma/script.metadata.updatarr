@@ -1162,6 +1162,7 @@ def run_missing_metadata_scan(dry_run=False, scope=None, force_full=False, prese
 def run_all_updatarr():
     run_scan_and_update(dry_run=False, force_full=False, preserve_nfo_cache=False)
     run_missing_metadata_scan(dry_run=False, scope="all", force_full=False, preserve_nfo_cache=True)
+    run_repair_broken_artwork()
 
 
 def run_test_db_connection():
@@ -1923,7 +1924,7 @@ def main():
 
     # Interactive GUI Menu
     menu_options = [
-        "Run All (Video Versions + Missing Metadata)",
+        "Run All (Video Versions + Missing Metadata + Artwork Repair)",
         "Video Versions: Scan & Update (Incremental)",
         "Video Versions: Full Rescan & Update",
         "Video Versions: Dry Run (Preview Changes)",

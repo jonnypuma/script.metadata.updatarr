@@ -26,6 +26,7 @@ from lib.default_version_manager import swap_default_version
 from lib.metadata_updater import MetadataUpdater
 from lib.audit_manager import FieldLockManager, AuditManager
 from lib.nfo_exporter import export_item_nfo
+from lib.artwork_health import scan_item_broken_artwork, repair_broken_artwork
 
 try:
     import xbmc
@@ -65,6 +66,82 @@ def _coerce_revert_value(target_table, col, old_val):
         except ValueError:
             return 0
     return "" if old_val is None else old_val
+
+
+def _handle_single_item_artwork_repair(adapter, settings, media_type, id_media, title):
+    progress = ProgressDialog("Metadata Updatarr", "Checking artwork for {}...".format(title))
+
+    def on_prog(cur, tot, msg):
+        pct = (float(cur) / float(tot)) * 100 if tot > 0 else 0
+        progress.update(pct, msg)
+        return progress.is_canceled()
+
+    try:
+        broken_items, checked_cnt = scan_item_broken_artwork(
+            adapter,
+            media_type=media_type,
+            media_id=id_media,
+            settings=settings,
+            progress_callback=on_prog,
+            include_remote=True,
+            include_local=True,
+            include_children=(media_type == "tvshow"),
+        )
+    finally:
+        progress.close()
+
+    if not broken_items:
+        show_ok_dialog(
+            "Artwork Health Check",
+            "Checked {} artwork reference(s) for {}:\nNo broken artwork links found!".format(checked_cnt, title)
+        )
+        return
+
+    resolvable = [it for it in broken_items if it.get("new_url")]
+    unresolvable = [it for it in broken_items if not it.get("new_url")]
+    lines = [
+        "=== Broken Artwork Preview: {} ===".format(title),
+        "Checked: {} | Broken: {} | Resolvable: {} | Unresolvable: {}".format(
+            checked_cnt, len(broken_items), len(resolvable), len(unresolvable)
+        ),
+        "--------------------------------------------------",
+        ""
+    ]
+    for it in broken_items:
+        code = it["status_code"]
+        status_str = "Missing File" if code == "MISSING_FILE" else "HTTP {}".format(code)
+        fix_str = "Replace via {} -> {}".format(it["source"], it["new_url"]) if it.get("new_url") else "No replacement found"
+        lines.append(u"- [{}] {} ({}) [{}]\n  Broken: {}\n  Action: {}\n".format(
+            it["media_type"], it["label"], it["art_type"], status_str, it["dead_url"], fix_str
+        ))
+
+    show_text_dialog("Broken Artwork Preview", "\n".join(lines))
+    if HAS_XBMC:
+        xbmc.sleep(200)
+
+    opts = []
+    modes = []
+    if resolvable:
+        opts.append("Replace {} Broken Art Link(s) Only (Backup First)".format(len(resolvable)))
+        modes.append(False)
+    if unresolvable:
+        opts.append("Replace Resolved ({}) + Remove {} Dead Link(s)".format(len(resolvable), len(unresolvable)))
+        modes.append(True)
+    opts.append("Cancel")
+
+    c_idx = show_select_dialog("Repair Broken Artwork?", opts)
+    if c_idx < 0 or c_idx >= len(modes):
+        return
+
+    rep, rem, _ = repair_broken_artwork(
+        adapter,
+        broken_items=broken_items,
+        remove_unresolvable=modes[c_idx],
+        retention=settings.backup_retention,
+    )
+    show_notification("Metadata Updatarr", "Artwork: {} replaced, {} removed".format(rep, rem))
+    if HAS_XBMC:
+        xbmc.executebuiltin("Container.Refresh")
 
 
 def _handle_single_item_metadata_scan(adapter, settings, media_type, id_media, title):
@@ -547,6 +624,7 @@ def run_context_update():
             else "Scan & Fill Missing Metadata Now"
         )
         actions.append(("scan_meta", scan_lbl))
+        actions.append(("repair_art", "Repair Broken Artwork (404 / Missing Files)"))
 
         if media_type in ("movie", "episode"):
             if len(rows) > 1:
@@ -574,6 +652,8 @@ def run_context_update():
         act_key = actions[choice][0]
         if act_key == "scan_meta":
             _handle_single_item_metadata_scan(adapter, settings, media_type, id_media, title)
+        elif act_key == "repair_art":
+            _handle_single_item_artwork_repair(adapter, settings, media_type, id_media, title)
         elif act_key == "swap":
             _handle_swap_default(adapter, settings, rows, media_type, id_media, title)
         elif act_key == "version":

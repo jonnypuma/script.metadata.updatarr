@@ -44,6 +44,7 @@ from lib.omdb_client import OMDbFallbackClient
 from lib.fanart_client import FanartTVClient
 from lib.path_filter import get_exclusion_tokens, is_path_excluded
 from lib.audit_manager import FieldLockManager, AuditManager
+from lib.artwork_health import find_local_artwork_file
 
 
 def get_metadata_scan_state_path():
@@ -549,10 +550,32 @@ class MetadataUpdater:
             language=primary_lang,
         )
         self._tvshow_nfo_cache = {}
+        self._art_dir_cache = {}
         self._existing_art_map = {}
         self._unresolved_item_keys = set()
         self._lock_mgr = None
         self._cache_lock = threading.Lock()
+
+    def _fill_local_artwork(self, mtype, folder, missing_art, art, stem="", season=None):
+        if not folder or not missing_art:
+            return False
+        added = False
+        for at in missing_art:
+            if at in art:
+                continue
+            with self._cache_lock:
+                local_path = find_local_artwork_file(
+                    mtype=mtype,
+                    folder=folder,
+                    art_type=at,
+                    stem=stem,
+                    season=season,
+                    dir_cache=self._art_dir_cache,
+                )
+            if local_path:
+                art[at] = local_path
+                added = True
+        return added
 
     def _mark_unresolved(self, item_key):
         with self._cache_lock:
@@ -1163,6 +1186,9 @@ class MetadataUpdater:
                     art[at] = s_nfo["art"][at]
             if new_plot or new_name or art:
                 sources.append("NFO")
+        if show_path and self._fill_local_artwork("season", show_path, missing_art, art, season=season_num):
+            if "Local File" not in sources:
+                sources.append("Local File")
 
         if getattr(self.settings, "season_scan_tmdb", True):
             still_plot = need_plot and not new_plot
@@ -1377,6 +1403,9 @@ class MetadataUpdater:
 
         if fields or cast or directors or writers or countries or tags or art or streams or set_candidate:
             sources.append("NFO")
+        movie_stem = os.path.splitext((row.get("strFilename") or "").strip())[0]
+        if self._fill_local_artwork("movie", row.get("strPath") or "", missing_art, art, stem=movie_stem):
+            sources.append("Local File")
 
         resolved_tmdb = ""
         core_missing_art = [at for at in missing_art if at in ("poster", "fanart", "clearlogo")]
@@ -1782,6 +1811,8 @@ class MetadataUpdater:
                 art[at] = nfo_data["art"][at]
         if fields or cast or tags or art:
             sources.append("NFO")
+        if self._fill_local_artwork("tvshow", row.get("strPath") or "", missing_art, art):
+            sources.append("Local File")
 
         core_missing_art = [at for at in missing_art if at in ("poster", "fanart", "clearlogo")]
         need_tvdb_for_fanart = bool(
@@ -1979,6 +2010,9 @@ class MetadataUpdater:
             streams = nfo_data["streams"]
         if fields or cast or directors or writers or art or streams:
             sources.append("NFO")
+        ep_stem = os.path.splitext((row.get("strFilename") or "").strip())[0]
+        if self._fill_local_artwork("episode", row.get("strPath") or "", missing_art, art, stem=ep_stem):
+            sources.append("Local File")
 
         still_needs_tmdb = (
             (need_title and "c00" not in fields)

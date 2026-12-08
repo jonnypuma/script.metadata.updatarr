@@ -224,24 +224,26 @@ def _join_media_path(folder, filename):
     return os.path.join(folder, filename)
 
 
-def _find_local_replacement_art(mtype, mid, art_type, dead_url, ctx, dir_cache, dir_lister):
-    """Check the item's media folder for standard local artwork files before querying online APIs."""
-    if not dir_lister:
+def find_local_artwork_file(
+    mtype, folder, art_type, stem="", season=None, exclude_url="", dir_cache=None, dir_lister=list_dir
+):
+    """
+    Check `folder` (cached 1x per folder in `dir_cache`) for standard local Kodi artwork files
+    matching `(mtype, art_type, stem, season)`. Returns the full path/URL if found, else `""`.
+    """
+    if not folder or not dir_lister:
         return ""
-    item_ctx = (ctx.get(mtype) or {}).get(mid) or {}
-    folder = item_ctx.get("path") or _derive_parent_folder(dead_url)
-    if not folder:
-        return ""
+    cache = dir_cache if dir_cache is not None else {}
 
     fnorm = folder.rstrip("/\\") + ("/" if ("://" in folder or "/" in folder) else "\\")
-    if fnorm not in dir_cache:
+    if fnorm not in cache:
         try:
             _, files = dir_lister(folder)
-            dir_cache[fnorm] = {f.lower(): f for f in (files or []) if f}
+            cache[fnorm] = {f.lower(): f for f in (files or []) if f}
         except Exception:
-            dir_cache[fnorm] = {}
+            cache[fnorm] = {}
 
-    files_map = dir_cache[fnorm]
+    files_map = cache[fnorm]
     if not files_map:
         return ""
 
@@ -259,7 +261,6 @@ def _find_local_replacement_art(mtype, mid, art_type, dead_url, ctx, dir_cache, 
 
     bases = []
     if mtype == "movie":
-        stem = item_ctx.get("stem") or ""
         if stem:
             for a in aliases:
                 bases.append("{}-{}".format(stem, a))
@@ -273,10 +274,9 @@ def _find_local_replacement_art(mtype, mid, art_type, dead_url, ctx, dir_cache, 
         if atype == "poster":
             bases.append("folder")
     elif mtype == "season":
-        s_num = item_ctx.get("season")
-        if s_num is not None:
+        if season is not None:
             try:
-                sn = int(s_num)
+                sn = int(season)
                 prefixes = ["season-specials", "season00", "season0"] if sn == 0 else [
                     "season{:02d}".format(sn), "season{}".format(sn)
                 ]
@@ -286,7 +286,6 @@ def _find_local_replacement_art(mtype, mid, art_type, dead_url, ctx, dir_cache, 
             except (TypeError, ValueError):
                 pass
     elif mtype == "episode":
-        stem = item_ctx.get("stem") or ""
         if stem:
             for a in aliases:
                 bases.append("{}-{}".format(stem, a))
@@ -294,7 +293,7 @@ def _find_local_replacement_art(mtype, mid, art_type, dead_url, ctx, dir_cache, 
                 tbn_match = files_map.get("{}.tbn".format(stem).lower())
                 if tbn_match:
                     cand_path = _join_media_path(folder, tbn_match)
-                    if cand_path != dead_url:
+                    if cand_path != exclude_url:
                         return cand_path
 
     for base in bases:
@@ -302,9 +301,25 @@ def _find_local_replacement_art(mtype, mid, art_type, dead_url, ctx, dir_cache, 
             actual = files_map.get((base + ext).lower())
             if actual:
                 cand_path = _join_media_path(folder, actual)
-                if cand_path != dead_url:
+                if cand_path != exclude_url:
                     return cand_path
     return ""
+
+
+def _find_local_replacement_art(mtype, mid, art_type, dead_url, ctx, dir_cache, dir_lister):
+    """Check the item's media folder for standard local artwork files before querying online APIs."""
+    item_ctx = (ctx.get(mtype) or {}).get(mid) or {}
+    folder = item_ctx.get("path") or _derive_parent_folder(dead_url)
+    return find_local_artwork_file(
+        mtype=mtype,
+        folder=folder,
+        art_type=art_type,
+        stem=item_ctx.get("stem") or "",
+        season=item_ctx.get("season"),
+        exclude_url=dead_url,
+        dir_cache=dir_cache,
+        dir_lister=dir_lister,
+    )
 
 
 def _resolve_replacement_art(
@@ -433,8 +448,9 @@ def _resolve_replacement_art(
     return "", ""
 
 
-def scan_broken_artwork(
+def _scan_art_rows(
     adapter,
+    rows,
     settings=None,
     progress_callback=None,
     url_checker=None,
@@ -443,24 +459,6 @@ def scan_broken_artwork(
     local_exists_checker=None,
     dir_lister=None
 ):
-    """
-    Scan remote HTTP/HTTPS URLs (for `404`/`410`) and optionally local/SMB paths (for missing files)
-    in Kodi's `art` table, then look up live replacement artwork from TMDB / Fanart.tv / OMDb.
-    For local/SMB checks, parent media folders are verified first so an offline NAS/drive never
-    causes false positives.
-    Returns `(broken_items, total_checked_entries)`.
-    """
-    tables = set(adapter.get_tables())
-    if "art" not in tables or (not include_remote and not include_local):
-        return [], 0
-
-    if include_local:
-        rows = adapter.query("SELECT media_id, media_type, type, url FROM art WHERE url IS NOT NULL AND TRIM(url) != ''")
-    else:
-        rows = adapter.query(
-            "SELECT media_id, media_type, type, url FROM art "
-            "WHERE url LIKE 'http://%' OR url LIKE 'https://%'"
-        )
     if not rows:
         return [], 0
 
@@ -605,6 +603,107 @@ def scan_broken_artwork(
         })
 
     return broken_items, total_targets
+
+
+def scan_broken_artwork(
+    adapter,
+    settings=None,
+    progress_callback=None,
+    url_checker=None,
+    include_remote=True,
+    include_local=False,
+    local_exists_checker=None,
+    dir_lister=None
+):
+    """
+    Scan remote HTTP/HTTPS URLs (for `404`/`410`) and optionally local/SMB paths (for missing files)
+    in Kodi's `art` table, then look up live replacement artwork from Local Files / TMDB / Fanart.tv / OMDb.
+    For local/SMB checks, parent media folders are verified first so an offline NAS/drive never
+    causes false positives.
+    Returns `(broken_items, total_checked_entries)`.
+    """
+    tables = set(adapter.get_tables())
+    if "art" not in tables or (not include_remote and not include_local):
+        return [], 0
+
+    if include_local:
+        rows = adapter.query("SELECT media_id, media_type, type, url FROM art WHERE url IS NOT NULL AND TRIM(url) != ''")
+    else:
+        rows = adapter.query(
+            "SELECT media_id, media_type, type, url FROM art "
+            "WHERE url LIKE 'http://%' OR url LIKE 'https://%'"
+        )
+    return _scan_art_rows(
+        adapter,
+        rows,
+        settings=settings,
+        progress_callback=progress_callback,
+        url_checker=url_checker,
+        include_remote=include_remote,
+        include_local=include_local,
+        local_exists_checker=local_exists_checker,
+        dir_lister=dir_lister,
+    )
+
+
+def scan_item_broken_artwork(
+    adapter,
+    media_type,
+    media_id,
+    settings=None,
+    progress_callback=None,
+    url_checker=None,
+    include_remote=True,
+    include_local=True,
+    include_children=True,
+    local_exists_checker=None,
+    dir_lister=None
+):
+    """
+    Scan artwork rows for a single library item (and optionally seasons/episodes for `tvshow`).
+    Returns `(broken_items, total_checked_entries)`.
+    """
+    tables = set(adapter.get_tables())
+    mtype = (media_type or "").strip().lower()
+    if "art" not in tables or mtype not in SUPPORTED_ART_MEDIA_TYPES or (not include_remote and not include_local):
+        return [], 0
+
+    targets = [(mtype, int(media_id))]
+    if mtype == "tvshow" and include_children:
+        season_tbl = "seasons" if "seasons" in tables else ("season" if "season" in tables else None)
+        if season_tbl:
+            for r in adapter.query("SELECT idSeason FROM {} WHERE idShow = ?".format(season_tbl), (int(media_id),)):
+                targets.append(("season", int(r["idSeason"])))
+        if "episode" in tables:
+            for r in adapter.query("SELECT idEpisode FROM episode WHERE idShow = ?", (int(media_id),)):
+                targets.append(("episode", int(r["idEpisode"])))
+
+    by_type = {}
+    for t_type, t_id in targets:
+        by_type.setdefault(t_type, []).append(t_id)
+
+    rows = []
+    url_filter = "url IS NOT NULL AND TRIM(url) != ''" if include_local else "(url LIKE 'http://%' OR url LIKE 'https://%')"
+    for t_type, ids in by_type.items():
+        for i in range(0, len(ids), 200):
+            chunk = ids[i:i + 200]
+            ph = ",".join(["?"] * len(chunk))
+            sql = "SELECT media_id, media_type, type, url FROM art WHERE media_type = ? AND media_id IN ({}) AND {}".format(
+                ph, url_filter
+            )
+            rows.extend(adapter.query(sql, tuple([t_type] + chunk)))
+
+    return _scan_art_rows(
+        adapter,
+        rows,
+        settings=settings,
+        progress_callback=progress_callback,
+        url_checker=url_checker,
+        include_remote=include_remote,
+        include_local=include_local,
+        local_exists_checker=local_exists_checker,
+        dir_lister=dir_lister,
+    )
 
 
 def repair_broken_artwork(adapter, broken_items, remove_unresolvable=False, retention=3):
