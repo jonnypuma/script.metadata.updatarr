@@ -528,7 +528,6 @@ class TestAdvancedFeatures(unittest.TestCase):
         settings.scan_nfo = True
         settings.scan_filenames = True
         settings.incremental_scan = True
-        settings.label_multiversion_quality = True
 
         updater = VersionUpdater(self.adapter, settings)
         res = updater.scan_for_changes()
@@ -536,17 +535,17 @@ class TestAdvancedFeatures(unittest.TestCase):
 
         # Shared folder: Directors.Cut filename beats shared movie.nfo (Theatrical Cut)
         self.assertEqual(by_file[1], "Director's Cut")
-        # Hot Fuzz multi-version gets quality fallback
-        self.assertEqual(by_file[3], "4K DV/HDR")
-        self.assertEqual(by_file[4], "1080p")
+        # Hot Fuzz multi-version without edition must NOT be named after quality
+        self.assertNotIn(3, by_file)
+        self.assertNotIn(4, by_file)
 
         # Second incremental scan should skip previously scanned files
         res2 = updater.scan_for_changes()
         self.assertEqual(len(res2.changes), 0)
 
-        # Force full rescan finds them again
+        # Force full rescan finds the editioned item again
         res3 = updater.scan_for_changes(force_full=True)
-        self.assertGreaterEqual(len(res3.changes), 3)
+        self.assertGreaterEqual(len(res3.changes), 1)
 
     def test_group_duplicate_movies(self):
         from lib.duplicate_grouper import find_duplicate_movies, group_duplicate_movies

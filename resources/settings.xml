@@ -51,11 +51,6 @@
           <default>true</default>
           <control type="toggle"/>
         </setting>
-        <setting id="label_multiversion_quality" type="boolean" label="32072">
-          <level>0</level>
-          <default>true</default>
-          <control type="toggle"/>
-        </setting>
         <setting id="notify_on_update" type="boolean" label="32027">
           <level>0</level>
           <default>true</default>

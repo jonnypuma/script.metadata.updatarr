@@ -8,7 +8,7 @@ import json
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from lib.kodi_compat import log, translate_path, make_dirs
 from lib.nfo_parser import find_edition_from_nfo, find_folder_edition_from_nfo, clear_nfo_cache
-from lib.filename_parser import parse_edition_from_filename, parse_quality_from_filename, normalize_edition_name
+from lib.filename_parser import parse_edition_from_filename, normalize_edition_name
 from lib.custom_mappings import clear_custom_mappings_cache
 from lib.backup_manager import BackupManager
 from lib.path_filter import get_exclusion_tokens, is_path_excluded
@@ -351,14 +351,6 @@ class VersionUpdater:
                 if not detected_edition and path and media_type == "movie":
                     folder_name = os.path.basename(path.rstrip("/\\"))
                     detected_edition = parse_edition_from_filename(folder_name)
-
-        # Quality fallback ONLY for grouped multi-version items when no edition was found
-        if (
-            not detected_edition
-            and getattr(self.settings, "label_multiversion_quality", True)
-            and (media_type, id_media) in multiversion_keys
-        ):
-            detected_edition = parse_quality_from_filename(filename)
 
         if not detected_edition:
             return None

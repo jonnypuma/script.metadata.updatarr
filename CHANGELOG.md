@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [0.5.3] - 2026-12-17
+
+### Removed
+- **Quality-Based Version Naming (`lib/version_updater.py`, `lib/duplicate_grouper.py`, `lib/config.py`, `resources/settings.xml`):** Removed the `label_multiversion_quality` setting and quality-fallback version naming (`4K`, `4K DV/HDR`, `1080p`, etc.) when no edition is present in `.nfo` or filenames. Un-editioned items are left unchanged by the version scanner and default to `Standard Edition` when grouping duplicates. *(Quality parsing in `lib/default_version_manager.py` remains used only for ranking highest-quality default versions.)*
+
+---
+
 ## [0.5.2] - 2026-12-08
 
 ### Added

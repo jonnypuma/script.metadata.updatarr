@@ -71,7 +71,6 @@ class AddonSettings:
             self.scan_filenames = _get_bool(addon, "scan_filenames", True)
             self.only_standard_edition = _get_bool(addon, "only_standard_edition", True)
             self.incremental_scan = _get_bool(addon, "incremental_scan", True)
-            self.label_multiversion_quality = _get_bool(addon, "label_multiversion_quality", True)
             self.notify_on_update = _get_bool(addon, "notify_on_update", True)
             self.excluded_paths = _get_str(addon, "excluded_paths", "")
 
@@ -136,7 +135,6 @@ class AddonSettings:
             self.scan_filenames = True
             self.only_standard_edition = True
             self.incremental_scan = True
-            self.label_multiversion_quality = True
             self.notify_on_update = True
             self.excluded_paths = ""
             self.season_scan_nfo = True

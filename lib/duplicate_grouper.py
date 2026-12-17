@@ -8,7 +8,7 @@ import os
 from lib.kodi_compat import log
 from lib.backup_manager import BackupManager
 from lib.nfo_parser import find_edition_from_nfo, find_folder_edition_from_nfo
-from lib.filename_parser import parse_edition_from_filename, parse_quality_from_filename
+from lib.filename_parser import parse_edition_from_filename
 from lib.path_filter import get_exclusion_tokens, is_path_excluded
 from lib.audit_manager import FieldLockManager
 
@@ -231,8 +231,6 @@ def _detect_label_for_entry(entry, shared_folders):
         if not label and path:
             label = parse_edition_from_filename(os.path.basename(path.rstrip("/\\")))
 
-    if not label:
-        label = parse_quality_from_filename(filename)
     return label or "Standard Edition"
 
 
