@@ -89,11 +89,20 @@ def is_schedule_due(last_schedule_run, interval_hours, now_ts=None):
     return (now_val - float(last_schedule_run)) >= interval_sec
 
 
-def run_silent_update(trigger_reason="Scheduled"):
+def run_silent_update(trigger_reason="Scheduled", monitor=None):
     """Performs an automated background scan and update (across all synced schemas if enabled)."""
     log("Running automated background update (trigger={})...".format(trigger_reason))
     settings = AddonSettings()
     configs = resolve_target_database_configs(settings)
+
+    def _is_aborted():
+        return bool(monitor is not None and monitor.abortRequested())
+
+    def _keep_going(*_args):
+        return not _is_aborted()
+
+    def _art_cancelled(*_args):
+        return _is_aborted()
 
     total_updated = 0
     bg_art_broken_items = None
@@ -105,6 +114,8 @@ def run_silent_update(trigger_reason="Scheduled"):
     ]
 
     for idx, config in enumerate(configs):
+        if _is_aborted():
+            break
         adapter = None
         try:
             adapter = get_adapter_for_config(config)
@@ -118,7 +129,12 @@ def run_silent_update(trigger_reason="Scheduled"):
             report_lines.append("Database: {}".format(db_label))
 
             updater = VersionUpdater(adapter, settings)
-            scan_res = updater.scan_for_changes(preserve_nfo_cache=(idx > 0))
+            scan_res = updater.scan_for_changes(
+                progress_callback=_keep_going,
+                preserve_nfo_cache=(idx > 0)
+            )
+            if _is_aborted():
+                break
             changes = scan_res.changes
             if changes:
                 res = updater.apply_changes(changes)
@@ -130,6 +146,8 @@ def run_silent_update(trigger_reason="Scheduled"):
                         ch.media_type, ch.title, ch.current_type, ch.target_type
                     ))
 
+            if _is_aborted():
+                break
             auto_rule = getattr(settings, "auto_default_version_rule", "none")
             if auto_rule in AUTO_DEFAULT_RULES:
                 swapped_cnt, _ = apply_auto_default_versions(
@@ -143,8 +161,11 @@ def run_silent_update(trigger_reason="Scheduled"):
                     total_updated += swapped_cnt
                     report_lines.append("  Auto-Default Versions swapped ({}): {}".format(auto_rule, swapped_cnt))
 
+            if _is_aborted():
+                break
             meta_updater = MetadataUpdater(adapter, settings)
             _, meta_changes = meta_updater.scan_missing_metadata(
+                progress_callback=_keep_going,
                 include_seasons=True,
                 include_movies=getattr(settings, "update_missing_movie_plots", True),
                 include_tvshows=getattr(settings, "update_missing_tv_metadata", True),
@@ -152,6 +173,8 @@ def run_silent_update(trigger_reason="Scheduled"):
                 include_sets=getattr(settings, "update_missing_set_metadata", True),
                 preserve_nfo_cache=True,
             )
+            if _is_aborted():
+                break
             if meta_changes:
                 meta_applied, _ = meta_updater.apply_metadata_changes(meta_changes)
                 total_updated += meta_applied
@@ -162,14 +185,19 @@ def run_silent_update(trigger_reason="Scheduled"):
                         mch.target_table, mch.media_label, mch.source, mch.summary_parts()
                     ))
 
+            if _is_aborted():
+                break
             if getattr(settings, "service_repair_broken_artwork", False):
                 if idx == 0:
                     broken_items, _ = scan_broken_artwork(
                         adapter,
                         settings=settings,
+                        progress_callback=_art_cancelled,
                         include_remote=True,
                         include_local=True,
                     )
+                    if _is_aborted():
+                        break
                     bg_art_broken_items = broken_items
                     if broken_items:
                         rep_cnt, _, _ = repair_broken_artwork(
@@ -199,7 +227,7 @@ def run_silent_update(trigger_reason="Scheduled"):
 
     if total_updated > 0:
         write_run_log(report_lines)
-        if settings.notify_on_update:
+        if settings.notify_on_update and not is_video_playing():
             show_notification(
                 "Metadata Updatarr",
                 "Updated {} metadata/version item(s)".format(total_updated)
@@ -246,7 +274,7 @@ def service_main():
                 pending_reason = "Startup (deferred during playback)"
                 save_service_state(last_schedule_run, pending_run=True)
             else:
-                run_silent_update(trigger_reason="Startup")
+                run_silent_update(trigger_reason="Startup", monitor=monitor)
                 last_schedule_run = time.time()
                 save_service_state(
                     last_schedule_run,
@@ -282,7 +310,7 @@ def service_main():
             if is_video_playing():
                 save_service_state(last_schedule_run, pending_run=True)
                 continue
-            run_silent_update(trigger_reason=pending_reason)
+            run_silent_update(trigger_reason=pending_reason, monitor=monitor)
             last_schedule_run = time.time()
             pending_run = False
             save_service_state(

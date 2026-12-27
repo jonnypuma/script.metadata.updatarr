@@ -176,6 +176,12 @@ def list_dir(path):
 # Dialog wrappers
 def show_notification(title, msg, time_ms=3500):
     if HAS_KODI:
+        try:
+            if xbmc.Player().isPlayingVideo():
+                log("[NOTIFICATION suppressed during playback] {}: {}".format(title, msg))
+                return
+        except Exception:
+            pass
         dialog = xbmcgui.Dialog()
         dialog.notification(title, msg, xbmcgui.NOTIFICATION_INFO, time_ms)
     else:

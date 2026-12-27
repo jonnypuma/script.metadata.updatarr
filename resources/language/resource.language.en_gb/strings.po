@@ -224,10 +224,6 @@ msgctxt "#32071"
 msgid "Incremental scan (skip previously scanned files)"
 msgstr ""
 
-msgctxt "#32072"
-msgid "Label multi-version items by resolution/HDR if no edition tag"
-msgstr ""
-
 msgctxt "#32080"
 msgid "Missing Metadata"
 msgstr ""

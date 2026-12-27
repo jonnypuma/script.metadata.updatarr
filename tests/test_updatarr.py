@@ -2019,6 +2019,35 @@ class TestV050Enhancements(unittest.TestCase):
         self.assertEqual(by_type["keyart"]["new_url"], "https://image.tmdb.org/t/p/original/key1.jpg")
         self.assertEqual(by_type["fanart2"]["new_url"], "https://image.tmdb.org/t/p/original/b2.jpg")
 
+    def test_service_abort_and_notification_suppression_during_playback(self):
+        import service
+        import lib.kodi_compat as kc
+
+        # 1. show_notification must suppress dialog.notification when xbmc.Player().isPlayingVideo() is True
+        fake_dialog = MagicMock()
+        fake_player = MagicMock()
+        fake_player.isPlayingVideo.return_value = True
+        fake_xbmc = MagicMock()
+        fake_xbmc.Player.return_value = fake_player
+        fake_xbmcgui = MagicMock()
+        fake_xbmcgui.Dialog.return_value = fake_dialog
+        with patch.object(kc, "HAS_KODI", True), \
+             patch.object(kc, "xbmc", fake_xbmc, create=True), \
+             patch.object(kc, "xbmcgui", fake_xbmcgui, create=True):
+            kc.show_notification("Metadata Updatarr", "Updated 5 items")
+        fake_dialog.notification.assert_not_called()
+
+        # 2. run_silent_update aborts immediately when monitor.abortRequested() is True
+        from lib.config import DatabaseConfig
+        fake_monitor = MagicMock()
+        fake_monitor.abortRequested.return_value = True
+        db_cfg = DatabaseConfig(db_type="sqlite", sqlite_path=self.db_path)
+        with patch.object(service, "resolve_target_database_configs", return_value=[db_cfg]), \
+             patch.object(service, "get_adapter_for_config") as mock_get_adapter:
+            res = service.run_silent_update(trigger_reason="Test", monitor=fake_monitor)
+        self.assertEqual(res, 0)
+        mock_get_adapter.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()

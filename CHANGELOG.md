@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [0.5.4] - 2026-12-27
+
+### Fixed
+- **Suppress Toasts During Video Playback (`lib/kodi_compat.py`, `service.py`):** `show_notification()` now checks `xbmc.Player().isPlayingVideo()` and logs instead of showing a toast during playback, and `service.py` also guards its completion notification with `not is_video_playing()`.
+- **Responsive Kodi Shutdown During Background Runs (`service.py`):** `run_silent_update()` now accepts `monitor` and passes `abortRequested()` cancellation callbacks to `VersionUpdater.scan_for_changes()`, `MetadataUpdater.scan_missing_metadata()`, and `scan_broken_artwork()`, aborting promptly between phases and MariaDB schemas.
+
+### Changed
+- **Metadata & Localization Cleanup (`addon.xml`, `resources/language/resource.language.en_gb/strings.po`):** Added `<news>` release highlights to `addon.xml` and removed unused string `#32072` from `strings.po`.
+
+---
+
 ## [0.5.3] - 2026-12-17
 
 ### Removed
